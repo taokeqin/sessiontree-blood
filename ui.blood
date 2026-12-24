@@ -480,6 +480,7 @@ fn chip_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: M
     let bg = if active { c_rgb(0x59595e, 1.0) } else { c_rgb(0x000000, 0.0) }
     let st = v.style(ui.Style {
         radius: 6.0
+        animate: true
         bg: .Some(bg)
         hover_bg: .Some(if active { c_rgb(0x67676d, 1.0) } else { c_white(0.08) })
         pressed_bg: .Some(c_rgb(0x707077, 1.0))
@@ -495,6 +496,7 @@ fn chip_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: M
 fn action_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 7.0
+        animate: true
         bg: .Some(c_rgb(0x3a3a3e, 1.0))
         hover_bg: .Some(c_rgb(0x48484d, 1.0))
         pressed_bg: .Some(c_rgb(0x54545a, 1.0))
@@ -511,6 +513,7 @@ fn action_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
 fn primary_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 7.0
+        animate: true
         bg: .Some(c_rgb(ACCENT_COLOR, 1.0))
         hover_bg: .Some(c_rgb(ACCENT_HI_COLOR, 1.0))
         pressed_bg: .Some(c_rgb(0x0070e0, 1.0))
@@ -525,6 +528,7 @@ fn primary_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
 fn soft_btn(mut v: ui.View<Msg>, key: str, label: str, accent: bool, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 6.0
+        animate: true
         bg: .Some(if accent { c_accent(0.20) } else { c_white(0.07) })
         hover_bg: .Some(if accent { c_accent(0.30) } else { c_white(0.13) })
         pressed_bg: .Some(if accent { c_accent(0.38) } else { c_white(0.20) })
@@ -544,6 +548,7 @@ fn toolbar_btn(mut v: ui.View<Msg>, key: str, label: str, icon_name: str, primar
     let fg = if primary { ui.Color.from_rgb(0xffffff, 1.0) } else { c_ink(0.95) }
     let st = v.style(ui.Style {
         radius: 7.0
+        animate: true
         bg: .Some(bg)
         hover_bg: .Some(hover)
         pressed_bg: .Some(pressed)
@@ -563,6 +568,7 @@ fn toolbar_btn(mut v: ui.View<Msg>, key: str, label: str, icon_name: str, primar
 fn icon_btn(mut v: ui.View<Msg>, key: str, icon_name: str, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 6.0
+        animate: true
         bg: .Some(c_white(0.06))
         hover_bg: .Some(c_white(0.13))
         pressed_bg: .Some(c_white(0.20))
@@ -577,6 +583,7 @@ fn icon_btn(mut v: ui.View<Msg>, key: str, icon_name: str, move msg: Msg) {
 fn panel_tab(mut v: ui.View<Msg>, key: str, label: str, count: u64, active: bool, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 6.0
+        animate: true
         bg: .Some(if active { c_white(0.14) } else { c_white(0.0) })
         hover_bg: .Some(c_white(0.09))
         pressed_bg: .Some(c_white(0.18))
@@ -603,6 +610,7 @@ fn panel_tab(mut v: ui.View<Msg>, key: str, label: str, count: u64, active: bool
 fn tool_icon_btn(mut v: ui.View<Msg>, key: str, icon_name: str, move msg: Msg) {
     let st = v.style(ui.Style {
         radius: 7.0
+        animate: true
         bg: .Some(c_white(0.0))
         hover_bg: .Some(c_white(0.10))
         pressed_bg: .Some(c_white(0.16))
@@ -765,6 +773,9 @@ fn tile_node(
     let selected_here = node.path == selected
     let st = v.style(ui.Style {
         radius: 5.0
+        animate: true
+        fade_enter: true
+        fade_exit: true
         bg: .Some(c_rgb(color, if depth <= 1u8 { 0.17 } else { 0.11 }))
         hover_bg: .Some(c_rgb(color, 0.27))
         pressed_bg: .Some(c_rgb(color, 0.34))
@@ -798,11 +809,14 @@ fn tile_node(
             let kids = sorted_nodes(bounded_children(node.clone(), metric), metric)
             let inner_w = (width - 8.0).max(1.0)
             let inner_h = (height - 21.0).max(1.0)
-            v.col("kids", ui.Box { w: .Fixed(inner_w), h: .Fixed(inner_h) }) { mut v =>
+            let kid_st = v.style(ui.Style { animate: true })
+            v.col("kids", ui.Box { w: .Fixed(inner_w), h: .Fixed(inner_h), style: kid_st }) { mut v =>
                 draw_mosaic(mut v, kids, inner_w, inner_h, metric, levels, depth + 1, selected.clone(), lang.clone())
             }
+            v.spring_size()
         }
     }
+    v.spring_size()
     v.on_click(.Select(node.path.clone()))
 }
 
@@ -830,28 +844,35 @@ fn draw_mosaic(
     let ratio: f32 = (sum / total).to_f32()
     let first = ordered.slice(0, at)
     let second = ordered.slice(at, ordered.len())
+    let split_st = v.style(ui.Style { animate: true })
     if width >= height {
         let w1 = std.num.max<f32>(width * ratio, 1.0)
         let w2 = std.num.max<f32>(width - w1, 1.0)
-        v.row("split_row_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
-            v.col("a", ui.Box { w: .Fixed(w1), h: .Fixed(height) }) { mut v =>
+        v.row("split_row_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height), style: split_st }) { mut v =>
+            v.col("a", ui.Box { w: .Fixed(w1), h: .Fixed(height), style: split_st }) { mut v =>
                 draw_mosaic(mut v, first, w1, height, metric, levels, depth, selected.clone(), lang.clone())
             }
-            v.col("b", ui.Box { w: .Fixed(w2), h: .Fixed(height) }) { mut v =>
+            v.spring_size()
+            v.col("b", ui.Box { w: .Fixed(w2), h: .Fixed(height), style: split_st }) { mut v =>
                 draw_mosaic(mut v, second, w2, height, metric, levels, depth, selected.clone(), lang.clone())
             }
+            v.spring_size()
         }
+        v.spring_size()
     } else {
         let h1 = std.num.max<f32>(height * ratio, 1.0)
         let h2 = std.num.max<f32>(height - h1, 1.0)
-        v.col("split_col_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
-            v.row("a", ui.Box { w: .Fixed(width), h: .Fixed(h1) }) { mut v =>
+        v.col("split_col_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height), style: split_st }) { mut v =>
+            v.row("a", ui.Box { w: .Fixed(width), h: .Fixed(h1), style: split_st }) { mut v =>
                 draw_mosaic(mut v, first, width, h1, metric, levels, depth, selected.clone(), lang.clone())
             }
-            v.row("b", ui.Box { w: .Fixed(width), h: .Fixed(h2) }) { mut v =>
+            v.spring_size()
+            v.row("b", ui.Box { w: .Fixed(width), h: .Fixed(h2), style: split_st }) { mut v =>
                 draw_mosaic(mut v, second, width, h2, metric, levels, depth, selected.clone(), lang.clone())
             }
+            v.spring_size()
         }
+        v.spring_size()
     }
 }
 
@@ -948,8 +969,9 @@ fn activity_chart(mut v: ui.View<Msg>, s: UiState) {
                 let frac = if peak <= 0.0 { 0.05f32 } else { (value / peak).to_f32() }
                 let h = std.num.max<f32>(42.0 * frac, if value > 0.0 { 2.0 } else { 1.0 })
                 let color = if value <= 0.0 { c_white(0.08) } else { c_rgb(GREEN_COLOR, 1.0) }
-                let st = v.style(ui.Style { bg: .Some(color), radius: 1.5 })
+                let st = v.style(ui.Style { bg: .Some(color), radius: 1.5, fade_enter: true })
                 v.rect("b$i", ui.Box { w: .Fixed(bar_w), h: .Fixed(h), style: st })
+                v.spring_size()
             }
         }
     }
@@ -1102,6 +1124,7 @@ fn list_row(mut v: ui.View<Msg>, node: Node, metric: Metric, selected: str, inde
     let active = node.path == selected
     let row_st = v.style(ui.Style {
         radius: 7.0
+        animate: true
         bg: .Some(if active { c_accent(0.18) } else { c_white(0.0) })
         hover_bg: .Some(if active { c_accent(0.24) } else { c_white(0.06) })
         pressed_bg: .Some(c_white(0.10))
@@ -1177,6 +1200,7 @@ fn contents_panel(mut v: ui.View<Msg>, s: UiState) {
     let fill_st = v.style(ui.Style { radius: 2.0, bg: .Some(c_rgb(GREEN_COLOR, 1.0)) })
     v.col("meter", ui.Box { w: .Fixed(292.0), h: .Fixed(3.0), style: track_st }) { mut v =>
         v.rect("fill", ui.Box { w: .Fixed(std.num.max<f32>(292.0 * frac, 2.0)), h: .Fixed(3.0), style: fill_st })
+        v.spring_size()
     }
     v.row("stats1", ui.Box { gap: 8.0 }) { mut v =>
         stat_plain(mut v, "a", tr(lang.clone(), "stat.sessions"), count(cur.sessions))
@@ -1427,9 +1451,12 @@ fn sidebar(mut v: ui.View<Msg>, s: UiState) {
                 panel_tab(mut v, "tabl", tr(lang.clone(), "panel.live"), live_count, s.panel is .Live, .Panel(.Live))
             }
         }
+        let pad_key = if s.panel is .Contents { "pad-contents" } else if s.panel is .Review { "pad-review" } else { "pad-live" }
         v.scroll("side-scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            v.col("side-pad", ui.Box { gap: 9.0, style: v.style(ui.Style {
+            v.col(pad_key, ui.Box { gap: 9.0, style: v.style(ui.Style {
                 pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0, bottom: 12.0 }
+                fade_enter: true
+                animate: true
             }) }) { mut v =>
                 match s.panel {
                     .Contents => contents_panel(mut v, s)
@@ -1501,7 +1528,7 @@ fn draw(s: UiState, mut v: ui.View<Msg>) {
 
 fn overlay_parts(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId, ui.StyleId) {
     let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
-    let backdrop_st = v.style(ui.Style { bg: .Some(c_rgb(0x000000, 0.55)) })
+    let backdrop_st = v.style(ui.Style { bg: .Some(c_rgb(0x000000, 0.55)), fade_enter: true })
     let card_st = v.style(ui.Style {
         radius: 14.0
         bg: .Some(c_rgb(0x242427, 1.0))
@@ -1511,6 +1538,8 @@ fn overlay_parts(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId, ui.StyleId) {
         shadow_dy: 10.0
         shadow_alpha: 0.45
         pad: ui.Insets.all(18.0)
+        fade_enter: true
+        animate: true
     })
     (layer_st, backdrop_st, card_st)
 }
@@ -1589,6 +1618,7 @@ fn compare_dialog(mut v: ui.View<Msg>, s: UiState) {
 fn check_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, checked: bool, move msg: Msg) {
     let row_st = v.style(ui.Style {
         radius: 8.0
+        animate: true
         hover_bg: .Some(c_white(0.06))
         pressed_bg: .Some(c_white(0.10))
         pad: ui.Insets.xy(8.0, 6.0)
