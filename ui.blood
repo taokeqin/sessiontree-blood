@@ -774,13 +774,17 @@ fn tile_node(
     let st = v.style(ui.Style {
         radius: 5.0
         animate: true
+        transition: .Curve(ui.motion.Spring { duration: 0.42, bounce: 0.10 })
         fade_enter: true
         fade_exit: true
         bg: .Some(c_rgb(color, if depth <= 1u8 { 0.17 } else { 0.11 }))
-        hover_bg: .Some(c_rgb(color, 0.27))
-        pressed_bg: .Some(c_rgb(color, 0.34))
-        border_w: 1.0
-        border: .Some(if selected_here { c_white(0.88) } else { c_rgb(color, 0.34) })
+        hover_bg: .Some(c_rgb(color, 0.30))
+        pressed_bg: .Some(c_rgb(color, 0.38))
+        border_w: if selected_here { 1.5 } else { 1.0 }
+        border: .Some(if selected_here { c_white(0.92) } else { c_rgb(color, 0.36) })
+        shadow_blur: if selected_here { 16.0 } else if depth <= 1u8 { 8.0 } else { 0.0 }
+        shadow_dy: 2.0
+        shadow_alpha: if selected_here { 0.28 } else if depth <= 1u8 { 0.12 } else { 0.0 }
         clip_children: true
         pad: ui.Insets.all(4.0)
     })
@@ -1030,6 +1034,7 @@ fn details_page(mut v: ui.View<Msg>, s: UiState) {
     let lang = s.lang.clone()
     let node = selected_node(s)
     let cur = current_node(s)
+    let hero_text = animated_metric_text(mut v, s, node.clone(), "detail")
     let title_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
     let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
     let value_st = v.style(ui.Style { font: ui.Font.sized(32.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
@@ -1055,7 +1060,7 @@ fn details_page(mut v: ui.View<Msg>, s: UiState) {
             } else if node.kind == "project" { node.title.clone() } else { "${node.tool} · ${node.children.len()} projects" }
             v.text("sub", subtitle, sub_st)
         }
-        v.text("value", s.metric.value(node.clone()), value_st)
+        v.text("value", hero_text, value_st)
         v.row("r1", ui.Box { gap: 8.0 }) { mut v =>
             stat_card(mut v, "s1", tr(lang.clone(), "stat.sessions"), count(node.sessions))
             stat_card(mut v, "s2", tr(lang.clone(), "stat.messages"), count(node.messages))
@@ -1125,6 +1130,7 @@ fn list_row(mut v: ui.View<Msg>, node: Node, metric: Metric, selected: str, inde
     let row_st = v.style(ui.Style {
         radius: 7.0
         animate: true
+        fade_enter: true
         bg: .Some(if active { c_accent(0.18) } else { c_white(0.0) })
         hover_bg: .Some(if active { c_accent(0.24) } else { c_white(0.06) })
         pressed_bg: .Some(c_white(0.10))
@@ -1155,9 +1161,24 @@ fn list_row(mut v: ui.View<Msg>, node: Node, metric: Metric, selected: str, inde
     }
 }
 
+fn metric_key_suffix(metric: Metric) -> str {
+    if metric is .Cost { "cost".clone() } else if metric is .Messages { "messages".clone() } else { "tokens".clone() }
+}
+
+fn animated_metric_text(mut v: ui.View<Msg>, s: UiState, node: Node, prefix: str) -> str {
+    let target = s.metric.amount(node).to_f32()
+    let name = "${prefix}-${metric_key_suffix(s.metric)}"
+    let shown = v.spring(name, target, ui.motion.SETTLE)
+    let positive = std.num.max<f32>(shown, 0.0)
+    if s.metric is .Cost { money(positive.to_f64()) }
+    else if s.metric is .Messages { count(positive.to_u64()) }
+    else { compact(positive.to_u64()) }
+}
+
 fn contents_panel(mut v: ui.View<Msg>, s: UiState) {
     let lang = s.lang.clone()
     let cur = current_node(s)
+    let hero_text = animated_metric_text(mut v, s, cur.clone(), "hero")
     let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.92)) })
     if s.query.trim().len() > 0 {
         let hits = search_hits(s.snapshot.root.clone(), s.query.clone(), s.metric)
@@ -1192,7 +1213,7 @@ fn contents_panel(mut v: ui.View<Msg>, s: UiState) {
     v.col("scopeblock", ui.Box { gap: 3.0 }) { mut v =>
         v.text("head", title, head_st)
         v.text("scope", summary, sub_st)
-        v.text("value", s.metric.value(cur.clone()), value_st)
+        v.text("value", hero_text, value_st)
     }
     let root_weight = s.metric.weight(s.snapshot.root.clone()).max(1.0)
     let frac = std.num.clamp<f32>(s.metric.weight(cur.clone()).to_f32() / root_weight.to_f32(), 0.0, 1.0)
@@ -1451,12 +1472,19 @@ fn sidebar(mut v: ui.View<Msg>, s: UiState) {
                 panel_tab(mut v, "tabl", tr(lang.clone(), "panel.live"), live_count, s.panel is .Live, .Panel(.Live))
             }
         }
-        let pad_key = if s.panel is .Contents { "pad-contents" } else if s.panel is .Review { "pad-review" } else { "pad-live" }
+        let cur_pad = current_node(s)
+        let pad_key = if s.panel is .Review { "pad-review" }
+            else if s.panel is .Live { "pad-live" }
+            else if s.query.trim().len() > 0 { "pad-search" }
+            else if s.selection != cur_pad.path { "pad-details" }
+            else { "pad-contents" }
         v.scroll("side-scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
             v.col(pad_key, ui.Box { gap: 9.0, style: v.style(ui.Style {
                 pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0, bottom: 12.0 }
                 fade_enter: true
+                fade_exit: true
                 animate: true
+                transition: .Curve(ui.motion.SETTLE.enter)
             }) }) { mut v =>
                 match s.panel {
                     .Contents => contents_panel(mut v, s)
@@ -1708,7 +1736,7 @@ fn custom_dialog(mut v: ui.View<Msg>, s: UiState) {
             v.row("middle", ui.Box {}) { mut v =>
                 v.spacer("left", .Fixed((v.vp().w - dw) / 2.0), .Fixed(1.0))
                 v.col("dialog", ui.Box { w: .Fixed(dw), h: .Fixed(dh), gap: 11.0, style: card_st }) { mut v =>
-                    let title_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
                     let body_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
                     let label_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
                     let field_st = v.style(ui.Style {
