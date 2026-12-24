@@ -147,3 +147,27 @@ test "ui dialog states render headlessly" {
     let _ = w6.step_with(s6, mut sh, text, draw)
     assert base.selection == "root"
 }
+
+test "motion overlay renders and tiles remain clickable" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = ui_test_state()
+    s.motion_active = true
+    s.motion_start_ns = 0u64
+    s.now_ns = 200_000_000u64
+    let w = ui.Scene.open<Msg>(1024u64, W, H)
+    let text = ui.OutlineText { advance: 8.0 }
+    let _ = w.step_with(s, mut sh, text, draw)
+    let tile = ui.key("win").child("root").child("body").child("maparea").child("treemap")
+        .child("mapbody").child("split_row_1").child("a").child("tile:agent:Claude Code")
+    match w.rect_of(tile) {
+        .Some(r) => {
+            let cx = r.x + r.w * 0.5
+            let cy = r.y + r.h * 0.5
+            w.input_with(mut s, .Down { x: cx, y: cy }, draw, on)
+            let _ = w.step_with(s, mut sh, text, draw)
+            w.input_with(mut s, .Up { x: cx, y: cy }, draw, on)
+            assert s.selection != "root"
+        }
+        .None => assert false
+    }
+}

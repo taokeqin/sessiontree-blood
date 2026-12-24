@@ -6,6 +6,13 @@ const H: f32 = 900.0
 const SIDEBAR_W: f32 = 320.0
 const TOP_H: f32 = 52.0
 const STATUS_H: f32 = 28.0
+const MOTION_NS: u64 = 850_000_000u64
+
+@derive(Copy)
+pub struct MotionFx {
+    pub active: bool = false
+    pub progress: f32 = 0.0
+}
 const NO_EVENT_KIND: u32 = 0u32
 const EVENT_CAP: u64 = 32u64
 const NO_EVENT: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
@@ -109,6 +116,10 @@ pub struct UiState {
     pub scanned_ms: u64 = 0
     pub pricing_source: str = ""
     pub actions: Vec<Action> = []
+    pub now_ns: u64 = 0
+    pub motion_start_ns: u64 = 0
+    pub motion_active: bool = false
+    pub motion_dirty: bool = true
 }
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -133,6 +144,20 @@ pub fn run_ui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Cl
         if !open { break }
         let changed = process_actions(mut state, sh)
         if changed { scene.invalidate() }
+        let now_ns = std.sys.Clock.now()
+        state.now_ns = now_ns
+        if state.motion_dirty {
+            state.motion_dirty = false
+            state.motion_start_ns = now_ns
+            state.motion_active = true
+            scene.invalidate()
+        }
+        if state.motion_active {
+            scene.invalidate()
+            if now_ns.saturating_sub(state.motion_start_ns) >= MOTION_NS {
+                state.motion_active = false
+            }
+        }
         let kind = scene.step_host_with(state, mut sh, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
@@ -201,6 +226,7 @@ fn update(mut s: UiState, move msg: Msg) {
         .Select(path) => {
             match find(s.snapshot.root.clone(), path.clone()) {
                 .Some(node) => {
+                    s.motion_dirty = true
                     if node.kind == "session" {
                         s.selection = path.clone()
                     } else if s.selection == path {
@@ -214,10 +240,11 @@ fn update(mut s: UiState, move msg: Msg) {
             }
         }
         .Enter(path) => enter_node(mut s, path)
-        .Metric(metric) => s.metric = metric
+        .Metric(metric) => { s.metric = metric; s.motion_dirty = true }
         .Range(range) => {
             s.focus = .None
             s.range = range
+            s.motion_dirty = true
             s.actions.push(.Refilter)
         }
         .Query(text) => s.query = text.clone()
@@ -262,10 +289,12 @@ fn update(mut s: UiState, move msg: Msg) {
             s.panel = .Contents
             s.scope = "root".clone()
             s.selection = "root".clone()
+            s.motion_dirty = true
             s.actions.push(.Refilter)
         }
         .ClearFocus => {
             s.focus = .None
+            s.motion_dirty = true
             s.actions.push(.Refilter)
         }
         .SetLang(tag) => {
@@ -290,6 +319,7 @@ fn enter_node(mut s: UiState, path: str) {
             } else {
                 s.scope = path.clone()
                 s.selection = path.clone()
+                s.motion_dirty = true
             }
         }
         .None => {}
@@ -308,6 +338,7 @@ fn back_node(mut s: UiState) {
     let current = current_node(s)
     if s.selection != current.path {
         s.selection = current.path
+        s.motion_dirty = true
     } else {
         up_node(mut s)
     }
@@ -326,8 +357,8 @@ fn process_actions(mut s: UiState, sh: ui.Window) -> bool needs {
     s.actions = Vec.new()
     for act in pending {
         match act {
-            .Scan => do_scan(mut s)
-            .Refilter => rebuild_filtered(mut s)
+            .Scan => { do_scan(mut s); s.motion_dirty = true }
+            .Refilter => { rebuild_filtered(mut s); s.motion_dirty = true }
             .ApplyCustom => {
                 let parsed = parse_custom_range(s.custom_start.clone(), s.custom_end.clone())
                 match parsed {
@@ -335,6 +366,7 @@ fn process_actions(mut s: UiState, sh: ui.Window) -> bool needs {
                         s.custom_open = false
                         s.focus = .None
                         s.range = range
+                        s.motion_dirty = true
                         rebuild_filtered(mut s)
                     }
                     .Err(error) => s.custom_error = error
@@ -767,10 +799,14 @@ fn sorted_nodes(nodes: Vec<Node>, metric: Metric) -> Vec<Node> {
 
 fn tile_node(
     mut v: ui.View<Msg>, node: Node, metric: Metric, levels: u8, depth: u8,
-    width: f32, height: f32, selected: str, lang: str,
+    width: f32, height: f32, selected: str, lang: str, fx: MotionFx,
 ) {
     let color = tile_color(node.clone(), depth)
     let selected_here = node.path == selected
+    let glow: f32 = if selected_here && fx.active {
+        let inv = 1.0 - fx.progress
+        inv * inv
+    } else { 0.0 }
     let st = v.style(ui.Style {
         radius: 5.0
         animate: true
@@ -780,11 +816,11 @@ fn tile_node(
         bg: .Some(c_rgb(color, if depth <= 1u8 { 0.17 } else { 0.11 }))
         hover_bg: .Some(c_rgb(color, 0.30))
         pressed_bg: .Some(c_rgb(color, 0.38))
-        border_w: if selected_here { 1.5 } else { 1.0 }
+        border_w: if selected_here { 1.5 + glow * 1.4 } else { 1.0 }
         border: .Some(if selected_here { c_white(0.92) } else { c_rgb(color, 0.36) })
-        shadow_blur: if selected_here { 16.0 } else if depth <= 1u8 { 8.0 } else { 0.0 }
+        shadow_blur: if selected_here { 16.0 + glow * 26.0 } else if depth <= 1u8 { 8.0 } else { 0.0 }
         shadow_dy: 2.0
-        shadow_alpha: if selected_here { 0.28 } else if depth <= 1u8 { 0.12 } else { 0.0 }
+        shadow_alpha: if selected_here { 0.28 + glow * 0.30 } else if depth <= 1u8 { 0.12 } else { 0.0 }
         clip_children: true
         pad: ui.Insets.all(4.0)
     })
@@ -815,7 +851,7 @@ fn tile_node(
             let inner_h = (height - 21.0).max(1.0)
             let kid_st = v.style(ui.Style { animate: true })
             v.col("kids", ui.Box { w: .Fixed(inner_w), h: .Fixed(inner_h), style: kid_st }) { mut v =>
-                draw_mosaic(mut v, kids, inner_w, inner_h, metric, levels, depth + 1, selected.clone(), lang.clone())
+                draw_mosaic(mut v, kids, inner_w, inner_h, metric, levels, depth + 1, selected.clone(), lang.clone(), fx)
             }
             v.spring_size()
         }
@@ -826,13 +862,13 @@ fn tile_node(
 
 fn draw_mosaic(
     mut v: ui.View<Msg>, nodes: Vec<Node>, width: f32, height: f32, metric: Metric,
-    levels: u8, depth: u8, selected: str, lang: str,
+    levels: u8, depth: u8, selected: str, lang: str, fx: MotionFx,
 ) {
     if nodes.len() == 0 || width < 2.0 || height < 2.0 { return }
     let ordered = sorted_nodes(nodes, metric)
     if ordered.len() == 1 {
         let node = ordered[0].clone()
-        tile_node(mut v, node, metric, levels, depth, width, height, selected, lang)
+        tile_node(mut v, node, metric, levels, depth, width, height, selected, lang, fx)
         return
     }
     let total: f64 = 0.0
@@ -854,11 +890,11 @@ fn draw_mosaic(
         let w2 = std.num.max<f32>(width - w1, 1.0)
         v.row("split_row_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height), style: split_st }) { mut v =>
             v.col("a", ui.Box { w: .Fixed(w1), h: .Fixed(height), style: split_st }) { mut v =>
-                draw_mosaic(mut v, first, w1, height, metric, levels, depth, selected.clone(), lang.clone())
+                draw_mosaic(mut v, first, w1, height, metric, levels, depth, selected.clone(), lang.clone(), fx)
             }
             v.spring_size()
             v.col("b", ui.Box { w: .Fixed(w2), h: .Fixed(height), style: split_st }) { mut v =>
-                draw_mosaic(mut v, second, w2, height, metric, levels, depth, selected.clone(), lang.clone())
+                draw_mosaic(mut v, second, w2, height, metric, levels, depth, selected.clone(), lang.clone(), fx)
             }
             v.spring_size()
         }
@@ -868,16 +904,65 @@ fn draw_mosaic(
         let h2 = std.num.max<f32>(height - h1, 1.0)
         v.col("split_col_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height), style: split_st }) { mut v =>
             v.row("a", ui.Box { w: .Fixed(width), h: .Fixed(h1), style: split_st }) { mut v =>
-                draw_mosaic(mut v, first, width, h1, metric, levels, depth, selected.clone(), lang.clone())
+                draw_mosaic(mut v, first, width, h1, metric, levels, depth, selected.clone(), lang.clone(), fx)
             }
             v.spring_size()
             v.row("b", ui.Box { w: .Fixed(width), h: .Fixed(h2), style: split_st }) { mut v =>
-                draw_mosaic(mut v, second, width, h2, metric, levels, depth, selected.clone(), lang.clone())
+                draw_mosaic(mut v, second, width, h2, metric, levels, depth, selected.clone(), lang.clone(), fx)
             }
             v.spring_size()
         }
         v.spring_size()
     }
+}
+
+fn treemap_fx(mut v: ui.View<Msg>, s: UiState, map_w: f32, map_h: f32) {
+    let elapsed = s.now_ns.saturating_sub(s.motion_start_ns)
+    let progress = std.num.clamp<f32>(elapsed.to_f32() / MOTION_NS.to_f32(), 0.0, 1.0)
+    if progress >= 1.0 { return }
+    let cur = current_node(s)
+    let base_color = if cur.kind == "root" { ACCENT_COLOR } else { agent_color(cur.tool) }
+    let inv = 1.0 - progress
+    v.canvas("fx", ui.Size { w: map_w, h: map_h }, |mut c, _t| {
+        let inv2 = inv * inv
+        let sweep_x = map_w * (progress * 1.35 - 0.22)
+        let band = 110.0 + 110.0 * inv
+        let transparent = c_rgb(base_color, 0.0)
+        let tint = c_rgb(base_color, 0.16 * inv + 0.02)
+        let a = ui.canvas.Pt.new(sweep_x, -24.0)
+        let b = ui.canvas.Pt.new(sweep_x + band * 0.55, -24.0)
+        let d = ui.canvas.Pt.new(sweep_x + band * 0.85, map_h + 24.0)
+        let e = ui.canvas.Pt.new(sweep_x - band * 0.25, map_h + 24.0)
+        let f = ui.canvas.Pt.new(sweep_x + band * 1.40, map_h + 24.0)
+        let g = ui.canvas.Pt.new(sweep_x + band * 1.02, -24.0)
+        c.tri(a, b, d, transparent, tint, tint, 0)
+        c.tri(a, d, e, transparent, tint, transparent, 0)
+        c.tri(b, g, d, tint, transparent, tint, 0)
+        c.tri(g, f, d, transparent, transparent, tint, 0)
+        let lead = ui.canvas.StrokeStyle { width: 1.8, ink: ui.Color.from_rgb(0xffffff, 0.22 * inv), caps: ui.CAP_ROUND }
+        c.line(ui.canvas.Pt.new(sweep_x + band * 0.55, 0.0), ui.canvas.Pt.new(sweep_x + band * 0.85, map_h), lead)
+        for i in 0..24u64 {
+            let r1 = ((i * 37u64 + 11u64) % 97u64).to_f32() / 97.0
+            let r2 = ((i * 53u64 + 7u64) % 89u64).to_f32() / 89.0
+            let r3 = ((i * 29u64 + 5u64) % 31u64).to_f32() / 31.0
+            let x = map_w * r1 + (r3 - 0.5) * 26.0 * progress
+            let y = map_h * (1.0 - r2) - progress * (50.0 + 180.0 * r2)
+            if y > -10.0 && y < map_h + 10.0 && x >= 0.0 && x <= map_w {
+                let alpha = 0.42 * inv * (0.35 + 0.65 * r3)
+                let col = if i % 4u64 == 0u64 { ui.Color.from_rgb(0xffffff, alpha) } else { c_rgb(base_color, alpha) }
+                let st = ui.canvas.StrokeStyle { width: 1.6, ink: col, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + (r3 - 0.5) * 9.0, y - 5.0 - 7.0 * r3), st)
+            }
+        }
+        let edge_ink = c_rgb(base_color, 0.32 * inv2)
+        let edge = ui.canvas.StrokeStyle { width: 1.4, ink: edge_ink, caps: ui.CAP_ROUND }
+        let inset = 1.0
+        c.line(ui.canvas.Pt.new(inset, inset), ui.canvas.Pt.new(map_w - inset, inset), edge)
+        c.line(ui.canvas.Pt.new(map_w - inset, inset), ui.canvas.Pt.new(map_w - inset, map_h - inset), edge)
+        c.line(ui.canvas.Pt.new(map_w - inset, map_h - inset), ui.canvas.Pt.new(inset, map_h - inset), edge)
+        c.line(ui.canvas.Pt.new(inset, map_h - inset), ui.canvas.Pt.new(inset, inset), edge)
+    })
+    v.decorative()
 }
 
 fn treemap(mut v: ui.View<Msg>, s: UiState, map_w: f32, map_h: f32) {
@@ -890,29 +975,32 @@ fn treemap(mut v: ui.View<Msg>, s: UiState, map_w: f32, map_h: f32) {
         clip_children: true
     })
     let cur = current_node(s)
-    v.col("treemap", ui.Box { w: .Fixed(map_w), h: .Fixed(map_h), style: map_st }) { mut v =>
-        if cur.kind == "session" {
-            v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
-                v.space()
-                symbol(mut v, "es", "doc.text", 36.0, 28.0, c_muted(0.55))
-                put_text(mut v, "empty", tr(lang.clone(), "empty.single_session"), 18.0, ui.FACE_SEMIBOLD, c_ink(0.85))
-                v.space()
-            }
-        } else {
-            let kids = bounded_children(cur.clone(), s.metric)
-            if kids.len() == 0 {
-                v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+    v.stack("treemap", ui.Box { w: .Fixed(map_w), h: .Fixed(map_h), style: map_st }) { mut v =>
+        v.col("mapbody", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            if cur.kind == "session" {
+                v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
                     v.space()
-                    symbol(mut v, "es", "square.stack.3d.up", 38.0, 30.0, c_muted(0.5))
-                    put_text(mut v, "empty", tr(lang.clone(), "empty.no_sessions"), 20.0, ui.FACE_SEMIBOLD, c_ink(0.88))
-                    put_text(mut v, "hint", tr(lang.clone(), "empty.reads"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+                    symbol(mut v, "es", "doc.text", 36.0, 28.0, c_muted(0.55))
+                    put_text(mut v, "empty", tr(lang.clone(), "empty.single_session"), 18.0, ui.FACE_SEMIBOLD, c_ink(0.85))
                     v.space()
                 }
             } else {
-                let levels: u8 = if cur.kind == "root" || cur.kind == "agent" { 3u8 } else { 1u8 }
-                draw_mosaic(mut v, kids, map_w, map_h, s.metric, levels, 1u8, s.selection.clone(), lang)
+                let kids = bounded_children(cur.clone(), s.metric)
+                if kids.len() == 0 {
+                    v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                        v.space()
+                        symbol(mut v, "es", "square.stack.3d.up", 38.0, 30.0, c_muted(0.5))
+                        put_text(mut v, "empty", tr(lang.clone(), "empty.no_sessions"), 20.0, ui.FACE_SEMIBOLD, c_ink(0.88))
+                        put_text(mut v, "hint", tr(lang.clone(), "empty.reads"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+                        v.space()
+                    }
+                } else {
+                    let levels: u8 = if cur.kind == "root" || cur.kind == "agent" { 3u8 } else { 1u8 }
+                    draw_mosaic(mut v, kids, map_w, map_h, s.metric, levels, 1u8, s.selection.clone(), lang, motion_fx(s))
+                }
             }
         }
+        if s.motion_active { treemap_fx(mut v, s, map_w, map_h) }
     }
 }
 
@@ -1159,6 +1247,13 @@ fn list_row(mut v: ui.View<Msg>, node: Node, metric: Metric, selected: str, inde
     } else {
         v.on_click(.Select(node.path.clone()))
     }
+}
+
+fn motion_fx(s: UiState) -> MotionFx {
+    if !s.motion_active { return MotionFx {} }
+    let elapsed = s.now_ns.saturating_sub(s.motion_start_ns)
+    let progress = std.num.clamp<f32>(elapsed.to_f32() / MOTION_NS.to_f32(), 0.0, 1.0)
+    MotionFx { active: true, progress }
 }
 
 fn metric_key_suffix(metric: Metric) -> str {
