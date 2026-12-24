@@ -1,0 +1,921 @@
+/// Sessions, aggregates, and the platform-independent treemap geometry.
+namespace sessiontree
+
+@derive(Eq, Show)
+pub struct SessionSignals {
+    pub turns: u32 = 0
+    pub compactions: u32 = 0
+    pub auto_compactions: u32 = 0
+    pub compact_pre_tokens_max: u64 = 0
+    pub compact_duration_ms: u64 = 0
+    pub compact_summary: bool = false
+    pub api_errors: u32 = 0
+    pub rate_limit_events: u32 = 0
+    pub connection_errors: u32 = 0
+    pub interrupted: bool = false
+    pub truncated: bool = false
+    pub cache_miss_turns: u32 = 0
+    pub first_turn_input: u64 = 0
+    pub max_turn_input: u64 = 0
+    pub turn_duration_ms: u64 = 0
+    pub error_kinds: Vec<(str, u32)> = []
+    pub error_samples: Vec<str> = []
+}
+
+pub fn SessionSignals.merge(mut s: SessionSignals, other: SessionSignals) {
+    s.turns += other.turns
+    s.compactions += other.compactions
+    s.auto_compactions += other.auto_compactions
+    s.compact_pre_tokens_max = std.num.max<u64>(s.compact_pre_tokens_max, other.compact_pre_tokens_max)
+    s.compact_duration_ms += other.compact_duration_ms
+    s.compact_summary = s.compact_summary || other.compact_summary
+    s.api_errors += other.api_errors
+    s.rate_limit_events += other.rate_limit_events
+    s.connection_errors += other.connection_errors
+    s.interrupted = s.interrupted || other.interrupted
+    s.truncated = s.truncated || other.truncated
+    s.cache_miss_turns += other.cache_miss_turns
+    s.first_turn_input = std.num.max<u64>(s.first_turn_input, other.first_turn_input)
+    s.max_turn_input = std.num.max<u64>(s.max_turn_input, other.max_turn_input)
+    s.turn_duration_ms += other.turn_duration_ms
+    for pair in other.error_kinds {
+        s.record_error_kind(pair.0.clone(), pair.1)
+    }
+    for sample in other.error_samples {
+        s.push_error_sample(sample)
+    }
+}
+
+pub fn SessionSignals.record_error_kind(mut s: SessionSignals, kind: str, amount: u32) {
+    for i in 0..s.error_kinds.len() {
+        if s.error_kinds[i].0 == kind {
+            s.error_kinds[i].1 += amount
+            return
+        }
+    }
+    s.error_kinds.push((kind.clone(), amount))
+}
+
+pub fn SessionSignals.push_error_sample(mut s: SessionSignals, sample: str) {
+    if s.error_samples.len() >= 6 { return }
+    let short: str = first_chars(sample.trim(), 160)
+    if short.is_empty() { return }
+    for existing in s.error_samples {
+        if existing == short { return }
+    }
+    s.error_samples.push(short)
+}
+
+pub fn SessionSignals.error_breakdown(s: SessionSignals) -> Vec<(str, u32)> {
+    let kinds = s.error_kinds.clone()
+    kinds.sort_by { a, b =>
+        if a.1 != b.1 {
+            if a.1 > b.1 { .Less } else { .Greater }
+        } else {
+            a.0.cmp(b.0)
+        }
+    }
+    kinds
+}
+
+pub fn merge_options(left: Option<SessionSignals>, right: Option<SessionSignals>) -> Option<SessionSignals> {
+    match (left, right) {
+        (.None, .None) => .None
+        (.Some(s), .None) => .Some(s.clone())
+        (.None, .Some(s)) => .Some(s.clone())
+        (.Some(a), .Some(b)) => {
+            let merged = a.clone()
+            merged.merge(b.clone())
+            .Some(merged)
+        }
+    }
+}
+
+pub struct Session {
+    pub key: str = ""
+    pub tool: str = ""
+    pub project: str = ""
+    pub title: str = ""
+    pub model: str = ""
+    pub messages: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub cost: f64 = 0.0
+    pub first_ts: i64 = 0
+    pub last_ts: i64 = 0
+    pub file: str = ""
+    pub signals: Option<SessionSignals> = .None
+}
+
+pub struct Node {
+    pub path: str = ""
+    pub name: str = ""
+    pub kind: str = ""
+    pub tool: str = ""
+    pub model: str = ""
+    pub title: str = ""
+    pub file: str = ""
+    pub sessions: u64 = 0
+    pub messages: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub cost: f64 = 0.0
+    pub first_ts: i64 = 0
+    pub last_ts: i64 = 0
+    pub signals: Option<SessionSignals> = .None
+    pub children: Vec<Node> = []
+}
+
+pub fn Node.tokens(s: Node) -> u64 { s.input + s.output }
+pub fn Node.cache(s: Node) -> u64 { s.cache_read + s.cache_write }
+pub fn Node.uncached_input(s: Node) -> u64 {
+    if s.tool == "Codex" { s.input.saturating_sub(s.cache_read) } else { s.input }
+}
+pub fn Node.is_leaf(s: Node) -> bool { s.children.len() == 0 }
+pub fn Node.cache_hit_rate(s: Node) -> Option<f64> {
+    cache_hit_rate(s.tool, s.input, s.cache_read, s.cache_write)
+}
+
+pub fn cache_hit_rate(tool: str, input: u64, cache_read: u64, cache_write: u64) -> Option<f64> {
+    let read: f64 = cache_read.to_f64()
+    let denominator: f64 = if tool == "Codex" {
+        input.to_f64()
+    } else {
+        (input + cache_read + cache_write).to_f64()
+    }
+    if denominator > 0.0 { .Some(std.num.min<f64>(read / denominator, 1.0)) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Metric {
+    Tokens,
+    Cost,
+    Messages,
+}
+
+pub fn Metric.weight(s: Metric, node: Node) -> f64 {
+    let w: f64 = match s {
+        .Tokens => node.tokens().to_f64()
+        .Cost => node.cost
+        .Messages => node.messages.to_f64()
+    }
+    std.num.max<f64>(w, 0.000001)
+}
+
+pub fn Metric.label(s: Metric) -> str {
+    match s {
+        .Tokens => "Tokens"
+        .Cost => "Cost"
+        .Messages => "Messages"
+    }
+}
+
+pub fn Metric.hint(s: Metric) -> str {
+    match s {
+        .Tokens => "Tile area = input + output tokens"
+        .Cost => "Tile area = cost in USD"
+        .Messages => "Tile area = messages"
+    }
+}
+
+pub fn Metric.amount(s: Metric, node: Node) -> f64 {
+    match s {
+        .Tokens => node.tokens().to_f64()
+        .Cost => node.cost
+        .Messages => node.messages.to_f64()
+    }
+}
+
+pub fn Metric.value(s: Metric, node: Node) -> str {
+    match s {
+        .Tokens => compact(node.tokens())
+        .Cost => cost_text(node)
+        .Messages => count(node.messages)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TimeRange {
+    All,
+    Last1,
+    Last7,
+    Last30,
+    Last90,
+    Custom { start: i64, end: i64 },
+}
+
+pub fn TimeRange.label(s: TimeRange) -> str {
+    match s {
+        .All => "All"
+        .Last1 => "1D"
+        .Last7 => "7D"
+        .Last30 => "30D"
+        .Last90 => "90D"
+        .Custom { .. } => "Custom"
+    }
+}
+
+pub fn TimeRange.title(s: TimeRange) -> str {
+    match s {
+        .All => "All time"
+        .Last1 => "Last 1 day"
+        .Last7 => "Last 7 days"
+        .Last30 => "Last 30 days"
+        .Last90 => "Last 90 days"
+        .Custom { .. } => "Custom range"
+    }
+}
+
+pub fn TimeRange.is_all(s: TimeRange) -> bool {
+    s is .All
+}
+
+pub fn TimeRange.contains(s: TimeRange, last_ts: i64, now: i64) -> bool needs { std.sys.Clock } {
+    match s {
+        .All => true
+        .Last1 => last_ts >= local_day_start(now, 0)
+        .Last7 => last_ts >= local_day_start(now, 6)
+        .Last30 => last_ts >= local_day_start(now, 29)
+        .Last90 => last_ts >= local_day_start(now, 89)
+        .Custom { start, end } => last_ts >= start && last_ts <= end
+    }
+}
+
+pub fn TimeRange.chart_days(s: TimeRange) -> u64 {
+    match s {
+        .All => 30
+        .Last1 => 1
+        .Last7 => 7
+        .Last30 => 30
+        .Last90 => 90
+        .Custom { start, end } => {
+            let days = ((end - start) / 86400000) + 1
+            std.num.clamp<i64>(days, 1, 90).to_u64()
+        }
+    }
+}
+
+pub fn TimeRange.chart_end(s: TimeRange, now: i64) -> i64 {
+    match s {
+        .Custom { end, .. } => end
+        _ => now
+    }
+}
+
+pub fn TimeRange.storage_value(s: TimeRange) -> str {
+    match s {
+        .All => "all"
+        .Last1 => "1d"
+        .Last7 => "7d"
+        .Last30 => "30d"
+        .Last90 => "90d"
+        .Custom { start, end } => "custom:$start:$end"
+    }
+}
+
+pub fn TimeRange.from_storage(value: str) -> Option<TimeRange> {
+    if value == "all" { return .Some(.All) }
+    if value == "1d" { return .Some(.Last1) }
+    if value == "7d" { return .Some(.Last7) }
+    if value == "30d" { return .Some(.Last30) }
+    if value == "90d" { return .Some(.Last90) }
+    let rest = value.strip_prefix("custom:") ?? ""
+    if rest.len() == 0 { return .None }
+    let colon = rest.find_from(":", 0) ?? rest.len()
+    if colon >= rest.len() { return .None }
+    let start_text = rest[0..colon]
+    let end_text = rest[colon + 1..rest.len()]
+    let start = start_text.parse_i64() ?? 0
+    let end = end_text.parse_i64() ?? 0
+    if start > 0 && end >= start { .Some(.Custom { start, end }) } else { .None }
+}
+
+pub struct Progress {
+    pub done: u64 = 0
+    pub total: u64 = 0
+    pub sessions: u64 = 0
+    pub phase: str = ""
+}
+
+pub struct Snapshot {
+    pub root: Node = Node {}
+    pub errors: Vec<str> = []
+    pub scanned_ms: u64 = 0
+    pub cache_hits: u64 = 0
+}
+
+pub fn Snapshot.filtered(s: Snapshot, range: TimeRange, now: i64) -> Snapshot needs { std.sys.Clock } {
+    s.filtered_with(range, now, .None)
+}
+
+pub fn Snapshot.filtered_with(
+    s: Snapshot,
+    range: TimeRange,
+    now: i64,
+    focus: Option<Vec<str>>,
+) -> Snapshot needs { std.sys.Clock } {
+    if range.is_all() && focus is .None { return s.clone() }
+    let root = match filter_node(s.root, range, now, focus) {
+        .Some(n) => n
+        .None => Node {
+        path: "root"
+        name: "All sessions"
+        kind: "root"
+    },
+    }
+    Snapshot {
+        root
+        errors: s.errors.clone()
+        scanned_ms: s.scanned_ms
+        cache_hits: s.cache_hits
+    }
+}
+
+priv fn path_in_focus(path: str, focus: Vec<str>) -> bool {
+    for p in focus {
+        if p == path { return true }
+    }
+    false
+}
+
+priv fn filter_node(
+    node: Node,
+    range: TimeRange,
+    now: i64,
+    focus: Option<Vec<str>>,
+) -> Option<Node> needs { std.sys.Clock } {
+    if node.kind == "session" {
+        let keep = range.contains(node.last_ts, now) && match focus {
+            .Some(paths) => path_in_focus(node.path, paths)
+            .None => true
+        }
+        return if keep { .Some(node.clone()) } else { .None }
+    }
+    let children: Vec<Node> = Vec.new()
+    for child in node.children {
+        match filter_node(child.clone(), range, now, focus) {
+            .Some(found) => children.push(found)
+            .None => {}
+        }
+    }
+    if children.len() == 0 && node.kind != "root" { return .None }
+    let parent = node.clone()
+    parent.children = children
+    refresh_parent(mut parent)
+    .Some(parent)
+}
+
+pub fn refresh_parent(mut node: Node) {
+    if node.kind == "session" { return }
+    node.sessions = 0
+    node.messages = 0
+    node.input = 0
+    node.output = 0
+    node.cache_read = 0
+    node.cache_write = 0
+    node.cost = 0.0
+    node.first_ts = 0
+    node.last_ts = 0
+    node.model = ""
+    node.signals = .None
+    for child in node.children {
+        node.sessions += child.sessions
+        node.messages += child.messages
+        node.input += child.input
+        node.output += child.output
+        node.cache_read += child.cache_read
+        node.cache_write += child.cache_write
+        node.cost += child.cost
+        node.first_ts = earliest(node.first_ts, child.first_ts)
+        node.last_ts = std.num.max<i64>(node.last_ts, child.last_ts)
+        if node.model.is_empty() && !child.model.is_empty() { node.model = child.model.clone() }
+        node.signals = merge_options(node.signals, child.signals)
+    }
+}
+
+pub fn daily_series(node: Node, metric: Metric, days: u64, end: i64) -> Vec<f64> needs { std.sys.Clock } {
+    let total_days = std.num.max<u64>(days, 1)
+    let series: Vec<f64> = Vec.new()
+    for _ in 0..total_days { series.push(0.0) }
+    let end_date = local_date_of(end)
+    let start_date = std.time.add_days(end_date, -(total_days.to_i64() - 1))
+    let start_day = std.time.days_from_civil(start_date)
+    walk_daily(node, metric, start_day, total_days, mut series)
+    series
+}
+
+priv fn walk_daily(node: Node, metric: Metric, start_day: i64, days: u64, mut series: Vec<f64>) needs { std.sys.Clock } {
+    if node.kind == "session" {
+        if node.last_ts <= 0 { return }
+        let date = local_date_of(node.last_ts)
+        let index = std.time.days_from_civil(date) - start_day
+        if index >= 0 && index.to_u64() < days {
+            series[index.to_u64()] += metric.amount(node)
+        }
+        return
+    }
+    for child in node.children {
+        walk_daily(child, metric, start_day, days, mut series)
+    }
+}
+
+pub fn hourly_series(node: Node, metric: Metric, end: i64) -> Vec<f64> needs { std.sys.Clock } {
+    let series: Vec<f64> = Vec.new()
+    for _ in 0..24u64 { series.push(0.0) }
+    let end_date = local_date_of(end)
+    let start = local_midnight(end_date)
+    let next_date = std.time.add_days(end_date, 1)
+    let stop = local_midnight(next_date)
+    walk_hourly(node, metric, start, stop, mut series)
+    series
+}
+
+priv fn walk_hourly(node: Node, metric: Metric, start: i64, stop: i64, mut series: Vec<f64>) needs { std.sys.Clock } {
+    if node.kind == "session" {
+        if node.last_ts >= start && node.last_ts < stop {
+            let dt = local_datetime(node.last_ts)
+            let hour: u64 = dt.time.hour.to_u64()
+            if hour < 24u64 { series[hour] += metric.amount(node) }
+        }
+        return
+    }
+    for child in node.children {
+        walk_hourly(child, metric, start, stop, mut series)
+    }
+}
+
+pub struct Tile {
+    pub node: Node = Node {}
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    pub depth: u8 = 0
+}
+
+const MASK_COLORS: [u32; 9] = [
+    0x0a84ff, 0x30d158, 0xff9f0a, 0xbf5af2, 0x40c8e0, 0xff375f, 0x5e5ce6, 0x64d2ff, 0xffd60a,
+]
+
+pub fn agent_color(tool: str) -> u32 {
+    let prefix = tool.strip_prefix("Agent ") ?? ""
+    if prefix.len() > 0 {
+        let index = prefix.parse_u64() ?? 0
+        if index >= 1 {
+            return MASK_COLORS[(index - 1) % 9]
+        }
+    }
+    if tool == "Claude Code" { return 0xff9f0a }
+    if tool == "OpenCode" { return 0x30d158 }
+    if tool == "Codex" { return 0x0a84ff }
+    if tool == "Cursor" { return 0xbf5af2 }
+    if tool == "Copilot" { return 0x64d2ff }
+    if tool == "Pi" { return 0xffd60a }
+    if tool == "DeepSeek" { return 0x5e5ce6 }
+    if tool == "ZCode" { return 0xbf5af2 }
+    if tool == "MiMo" { return 0xff375f }
+    if tool == "Antigravity" { return 0x40c8e0 }
+    if tool == "Kiro" { return 0x64d2ff }
+    0x8e8e93
+}
+
+pub fn tile_color(node: Node, depth: u8) -> u32 {
+    let base: u32 = agent_color(node.tool)
+    let hash: u32 = 0
+    for i in 0..node.name.len() {
+        hash = hash.wrapping_mul(31u32).wrapping_add(node.name.byte(i).to_u32())
+    }
+    let jitter: i32 = (hash % 13u32).to_i32() - 6
+    let lift: i32 = if depth > 1 { (depth - 1).to_i32() * 5 } else { 0 } + jitter
+    let r: i32 = std.num.clamp<i32>(((base >> 16) & 255).to_i32() + lift, 0, 255)
+    let g: i32 = std.num.clamp<i32>(((base >> 8) & 255).to_i32() + lift, 0, 255)
+    let b: i32 = std.num.clamp<i32>((base & 255).to_i32() + lift, 0, 255)
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+pub const MAP_BUDGET: u64 = 240
+
+pub fn bounded_children(node: Node, metric: Metric) -> Vec<Node> {
+    if node.children.len() <= MAP_BUDGET { return node.children.clone() }
+    let children = node.children.clone()
+    children.sort_by { a, b => metric_cmp_desc(metric, a, b) }
+    children.truncate(MAP_BUDGET)
+    children
+}
+
+pub fn metric_cmp_desc(metric: Metric, a: Node, b: Node) -> Ordering {
+    let wa = metric.weight(a)
+    let wb = metric.weight(b)
+    if wa < wb { .Greater } else if wa > wb { .Less } else { .Equal }
+}
+
+pub fn mosaic(nodes: Vec<Node>, width: f32, height: f32, metric: Metric, levels: u8) -> Vec<Tile> {
+    let result: Vec<Tile> = Vec.new()
+    let ordered = ordered_nodes(nodes, metric)
+    split_mosaic(ordered, 0.0, 0.0, width, height, metric, levels, 1, mut result)
+    result
+}
+
+priv fn ordered_nodes(nodes: Vec<Node>, metric: Metric) -> Vec<Node> {
+    let list: Vec<Node> = Vec.new()
+    for n in nodes {
+        if metric.weight(n) > 0.0 { list.push(n.clone()) }
+    }
+    list.sort_by { a, b => metric_cmp_desc(metric, a, b) }
+    list
+}
+
+priv fn split_mosaic(
+    nodes: Vec<Node>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    metric: Metric,
+    levels: u8,
+    depth: u8,
+    mut out: Vec<Tile>,
+) {
+    if nodes.len() == 0 || width < 2.0 || height < 2.0 { return }
+    if nodes.len() == 1 {
+        let node = nodes[0].clone()
+        out.push(Tile { node: node.clone(), x, y, width, height, depth })
+        if depth < levels && !node.is_leaf() && width > 90.0 && height > 65.0 {
+            let kids = ordered_nodes(bounded_children(node, metric), metric)
+            split_mosaic(kids, x + 3.0, y + 25.0, (width - 6.0).max(1.0), (height - 28.0).max(1.0), metric, levels, depth + 1, mut out)
+        }
+        return
+    }
+    let total: f64 = 0.0
+    for n in nodes { total += metric.weight(n) }
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at < nodes.len() - 1 && sum < total / 2.0 {
+        sum += metric.weight(nodes[at])
+        at += 1
+    }
+    let ratio: f32 = (sum / total).to_f32()
+    let first: Vec<Node> = nodes.slice(0, at)
+    let second: Vec<Node> = nodes.slice(at, nodes.len())
+    if width >= height {
+        split_mosaic(first, x, y, width * ratio, height, metric, levels, depth, mut out)
+        split_mosaic(second, x + width * ratio, y, width * (1.0 - ratio), height, metric, levels, depth, mut out)
+    } else {
+        split_mosaic(first, x, y, width, height * ratio, metric, levels, depth, mut out)
+        split_mosaic(second, x, y + height * ratio, width, height * (1.0 - ratio), metric, levels, depth, mut out)
+    }
+}
+
+pub fn build_tree(sessions: Vec<Session>, errors: Vec<str>, scanned_ms: u64) -> Snapshot {
+    let tools: Vec<str> = Vec.new()
+    let tool_sessions: Vec<Vec<Session>> = Vec.new()
+    for session in sessions {
+        let found: i64 = -1
+        for i in 0..tools.len() {
+            if tools[i] == session.tool { found = i.to_i64() }
+        }
+        if found < 0 {
+            tools.push(session.tool.clone())
+            let list: Vec<Session> = [session.clone()]
+            tool_sessions.push(list)
+        } else {
+            tool_sessions[found.to_u64()].push(session.clone())
+        }
+    }
+    let agents: Vec<Node> = Vec.new()
+    for ti in 0..tools.len() {
+        let tool = tools[ti].clone()
+        let tool_list = tool_sessions[ti].clone()
+        let projects: Vec<str> = Vec.new()
+        let project_sessions: Vec<Vec<Session>> = Vec.new()
+        for session in tool_list {
+            let found: i64 = -1
+            for i in 0..projects.len() {
+                if projects[i] == session.project { found = i.to_i64() }
+            }
+            if found < 0 {
+                projects.push(session.project.clone())
+                let list: Vec<Session> = [session.clone()]
+                project_sessions.push(list)
+            } else {
+                project_sessions[found.to_u64()].push(session.clone())
+            }
+        }
+        let project_nodes: Vec<Node> = Vec.new()
+        for pi in 0..projects.len() {
+            let project = projects[pi].clone()
+            let project_path = "agent:$tool|project:$project"
+            let project_name = if project.is_empty() { "(unknown project)" } else { basename(project) }
+            let node = Node {
+                path: project_path.clone()
+                name: project_name
+                kind: "project"
+                tool: tool.clone()
+                title: project
+            }
+            for session in project_sessions[pi] {
+                let leaf = Node {
+                    path: "$project_path|session:${session.key}"
+                    name: display_title(session.title, session.key)
+                    kind: "session"
+                    tool: session.tool.clone()
+                    model: session.model.clone()
+                    title: session.title.clone()
+                    file: session.file.clone()
+                }
+                absorb(mut leaf, session)
+                leaf.sessions = 1
+                absorb(mut node, session)
+                node.children.push(leaf)
+            }
+            node.children.sort_by { a, b =>
+                if a.tokens() != b.tokens() {
+                    if a.tokens() > b.tokens() { .Less } else { .Greater }
+                } else if a.last_ts != b.last_ts {
+                    if a.last_ts > b.last_ts { .Less } else { .Greater }
+                } else { .Equal }
+            }
+            node.sessions = node.children.len()
+            project_nodes.push(node)
+        }
+        let node = Node {
+            path: "agent:$tool"
+            name: tool.clone()
+            kind: "agent"
+            tool: tool
+        }
+        for project in project_nodes {
+            node.sessions += project.sessions
+            node.messages += project.messages
+            node.input += project.input
+            node.output += project.output
+            node.cache_read += project.cache_read
+            node.cache_write += project.cache_write
+            node.cost += project.cost
+            node.first_ts = earliest(node.first_ts, project.first_ts)
+            node.last_ts = std.num.max<i64>(node.last_ts, project.last_ts)
+            node.signals = merge_options(node.signals, project.signals)
+            node.children.push(project.clone())
+        }
+        node.children.sort_by { a, b =>
+            if a.tokens() != b.tokens() {
+                if a.tokens() > b.tokens() { .Less } else { .Greater }
+            } else if a.last_ts != b.last_ts {
+                if a.last_ts > b.last_ts { .Less } else { .Greater }
+            } else { .Equal }
+        }
+        agents.push(node)
+    }
+    agents.sort_by { a, b =>
+        if a.tokens() != b.tokens() {
+            if a.tokens() > b.tokens() { .Less } else { .Greater }
+        } else if a.last_ts != b.last_ts {
+            if a.last_ts > b.last_ts { .Less } else { .Greater }
+        } else { .Equal }
+    }
+    let root = Node {
+        path: "root"
+        name: "All sessions"
+        kind: "root"
+    }
+    for agent in move agents {
+        absorb_node(mut root, agent)
+        root.children.push(agent)
+    }
+    Snapshot { root, errors: errors.clone(), scanned_ms, cache_hits: 0 }
+}
+
+
+pub fn absorb(mut node: Node, session: Session) {
+    node.messages += session.messages
+    node.input += session.input
+    node.output += session.output
+    node.cache_read += session.cache_read
+    node.cache_write += session.cache_write
+    node.cost += session.cost
+    node.first_ts = earliest(node.first_ts, session.first_ts)
+    node.last_ts = std.num.max<i64>(node.last_ts, session.last_ts)
+    if node.model.is_empty() && !session.model.is_empty() { node.model = session.model.clone() }
+    node.signals = merge_options(node.signals, session.signals.clone())
+}
+
+pub fn absorb_node(mut node: Node, agent: Node) {
+    node.sessions += agent.sessions
+    node.messages += agent.messages
+    node.input += agent.input
+    node.output += agent.output
+    node.cache_read += agent.cache_read
+    node.cache_write += agent.cache_write
+    node.cost += agent.cost
+    node.first_ts = earliest(node.first_ts, agent.first_ts)
+    node.last_ts = std.num.max<i64>(node.last_ts, agent.last_ts)
+    if node.model.is_empty() && !agent.model.is_empty() { node.model = agent.model.clone() }
+    node.signals = merge_options(node.signals, agent.signals.clone())
+}
+
+pub fn earliest(current: i64, candidate: i64) -> i64 {
+    if candidate <= 0 { current }
+    else if current <= 0 { candidate }
+    else { std.num.min<i64>(current, candidate) }
+}
+
+pub fn display_title(title: str, key: str) -> str {
+    let text = title.trim()
+    if text.is_empty() {
+        let pos = key.rfind(":") ?? key.len()
+        if pos < key.len() { return first_chars(key[pos + 1..key.len()], 70) }
+        return "untitled session"
+    }
+    first_chars(text, 70)
+}
+
+pub fn find(node: Node, path: str) -> Option<Node> {
+    if node.path == path { return .Some(node.clone()) }
+    for child in node.children {
+        match find(child, path) {
+            .Some(found) => return .Some(found)
+            .None => {}
+        }
+    }
+    .None
+}
+
+pub fn ancestors(node: Node, path: str) -> Vec<Node> {
+    let trail: Vec<Node> = Vec.new()
+    if walk_ancestors(node, path, mut trail) { trail } else { Vec.new() }
+}
+
+priv fn walk_ancestors(node: Node, path: str, mut trail: Vec<Node>) -> bool {
+    trail.push(node.clone())
+    if node.path == path { return true }
+    for child in node.children {
+        if walk_ancestors(child, path, mut trail) { return true }
+    }
+    if trail.len() > 0 { trail.truncate(trail.len() - 1) }
+    false
+}
+
+pub fn basename(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 0 && trimmed.ends_with("/") {
+        trimmed = (trimmed.strip_suffix("/") ?? trimmed).clone()
+    }
+    let pos = trimmed.rfind("/") ?? trimmed.len()
+    if pos < trimmed.len() {
+        let name = trimmed[pos + 1..trimmed.len()]
+        if name.len() > 0 { return name.clone() }
+    }
+    trimmed.clone()
+}
+
+pub fn first_chars(text: str, limit: u64) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= limit { break }
+        out.push_char(ch)
+        count += 1
+    }
+    out
+}
+
+pub fn last_chars(text: str, limit: u64) -> str {
+    let total: u64 = 0
+    for ch in text.chars() { total += 1 }
+    if total <= limit { return text.clone() }
+    let skip = total - limit
+    let out: str = ""
+    let index: u64 = 0
+    for ch in text.chars() {
+        if index >= skip { out.push_char(ch) }
+        index += 1
+    }
+    out
+}
+
+pub fn count(value: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(value)
+    let n = digits.len()
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 && (n - i) % 3 == 0 { out.push_ascii(',') }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+pub fn compact(value: u64) -> str {
+    let f: f64 = value.to_f64()
+    let scaled: f64 = f
+    let unit: str = ""
+    if f >= 1000000000.0 {
+        scaled = f / 1000000000.0
+        unit = "B"
+    } else if f >= 1000000.0 {
+        scaled = f / 1000000.0
+        unit = "M"
+    } else if f >= 1000.0 {
+        scaled = f / 1000.0
+        unit = "K"
+    }
+    if unit.is_empty() { return std.text.fmt_f64_fixed(f, 0) }
+    if scaled >= 100.0 {
+        "${std.text.fmt_f64_fixed(scaled, 0)}$unit"
+    } else {
+        "${std.text.fmt_f64_fixed(scaled, 1)}$unit"
+    }
+}
+
+pub fn money(value: f64) -> str {
+    if value <= 0.0 { return "$0.00" }
+    if value < 0.01 { return "<$$0.01" }
+    if value < 1.0 { return "$$${std.text.fmt_f64_fixed(value, 3)}" }
+    "$$${std.text.fmt_f64_fixed(value, 2)}"
+}
+
+pub fn cost_text(node: Node) -> str {
+    if node.cost <= 0.0 && node.tool == "Cursor" { return "—" }
+    money(node.cost)
+}
+
+pub fn date(ts: i64) -> str needs { std.sys.Clock } {
+    if ts <= 0 { return "—" }
+    let dt = local_datetime(ts)
+    std.time.format_civil(dt, "%Y-%m-%d")
+}
+
+pub fn stamp(ts: i64) -> str needs { std.sys.Clock } {
+    if ts <= 0 { return "—" }
+    let dt = local_datetime(ts)
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M")
+}
+
+pub fn span(first: i64, last: i64) -> str needs { std.sys.Clock } {
+    if first <= 0 || last <= 0 { return "—" }
+    let a = date(first)
+    let b = date(last)
+    if a == b { a } else { "$a → $b" }
+}
+
+pub fn local_datetime(ts: i64) -> std.time.DateTime needs { std.sys.Clock } {
+    let t = std.time.Timestamp { ns: ts * 1000000i64 }
+    try { std.time.local(t)? } catch { std.sys.IoError { .. } => std.time.utc(t) }
+}
+
+pub fn local_date_of(ts: i64) -> std.time.Date needs { std.sys.Clock } {
+    local_datetime(ts).date
+}
+
+pub fn local_midnight(d: std.time.Date) -> i64 needs { std.sys.Clock } {
+    let naive_secs: i64 = std.time.days_from_civil(d) * 86400
+    let t = std.time.Timestamp { ns: naive_secs * 1000000000i64 }
+    let offset: i64 = try { std.sys.Clock.zone_offset(t)? } catch { std.sys.IoError { .. } => 0 }
+    (naive_secs - offset) * 1000
+}
+
+pub fn local_day_start(now: i64, days_back: i64) -> i64 needs { std.sys.Clock } {
+    let d = local_date_of(now)
+    let target = std.time.add_days(d, -days_back)
+    local_midnight(target)
+}
+
+pub fn parse_custom_range(start: str, end: str) -> Result<TimeRange, str> needs { std.sys.Clock } {
+    let first = try { std.time.parse_date(start.trim())? } catch { std.Malformed { .. } => { return .Err("must be YYYY-MM-DD") } }
+    let last = try { std.time.parse_date(end.trim())? } catch { std.Malformed { .. } => { return .Err("must be YYYY-MM-DD") } }
+    let lo = if std.time.days_from_civil(first) <= std.time.days_from_civil(last) { first } else { last }
+    let hi = if std.time.days_from_civil(first) <= std.time.days_from_civil(last) { last } else { first }
+    let start_ms = local_midnight(lo)
+    let end_ms = local_midnight(std.time.add_days(hi, 1)) - 1
+    .Ok(.Custom { start: start_ms, end: end_ms })
+}
+
+pub fn local_date(ts: i64) -> str needs { std.sys.Clock } {
+    let dt = local_datetime(ts)
+    std.time.format_civil(dt, "%Y-%m-%d")
+}
+
+pub fn utc_date(ts: i64) -> str {
+    if ts <= 0 { return "—" }
+    let t = std.time.Timestamp { ns: ts * 1000000i64 }
+    let dt = std.time.utc(t)
+    std.time.format_civil(dt, "%Y-%m-%d")
+}
+
+pub fn utc_stamp(ts: i64) -> str {
+    if ts <= 0 { return "—" }
+    let t = std.time.Timestamp { ns: ts * 1000000i64 }
+    let dt = std.time.utc(t)
+    std.time.format_civil(dt, "%Y-%m-%d %H:%M")
+}
+
+pub fn utc_span(first: i64, last: i64) -> str {
+    if first <= 0 || last <= 0 { return "—" }
+    let a = utc_date(first)
+    let b = utc_date(last)
+    if a == b { a } else { "$a → $b" }
+}

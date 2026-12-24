@@ -1,0 +1,486 @@
+/// Cross-platform view of agent processes running now and the sessions they belong to.
+namespace sessiontree
+
+const LIVE_ACTIVE_MS: i64 = 30000
+const LIVE_IDLE_MS: i64 = 120000
+const LIVE_RECENT_MS: i64 = 300000
+const LIVE_START_GRACE_MS: i64 = 300000
+
+@derive(std.Json)
+pub struct LiveReport {
+    pub generated_ms: i64 = 0
+    pub matched: Vec<LiveSession> = []
+    pub unmatched: Vec<UnmatchedProcess> = []
+}
+
+@derive(std.Json)
+pub struct LiveSession {
+    pub pids: Vec<u32> = []
+    pub agent: str = ""
+    pub status: str = ""
+    pub can_close: str = ""
+    pub matched_by: str = ""
+    pub session_key: str = ""
+    pub project: str = ""
+    pub title: str = ""
+    pub last_message_ms: i64 = 0
+    pub idle_secs: i64 = 0
+    pub cpu_percent: f32 = 0.0
+    pub location: str = ""
+    pub started_secs_ago: u64 = 0
+}
+
+@derive(std.Json)
+pub struct UnmatchedProcess {
+    pub pid: u32 = 0
+    pub agent: str = ""
+    pub cpu_percent: f32 = 0.0
+    pub location: str = ""
+    pub command: str = ""
+}
+
+pub struct LogSession {
+    pub tool: str = ""
+    pub project: str = ""
+    pub title: str = ""
+    pub key: str = ""
+    pub first_ts: i64 = 0
+    pub last_ts: i64 = 0
+}
+
+pub struct ProcInfo {
+    pub pid: u32 = 0
+    pub ppid: u32 = 0
+    pub cpu: f32 = 0.0
+    pub start_ms: i64 = 0
+    pub name: str = ""
+    pub command: str = ""
+    pub lower_command: str = ""
+}
+
+pub struct AgentSpec {
+    pub tool: str = ""
+    pub names: Vec<str> = []
+    pub needles: Vec<str> = []
+}
+
+fn make_agent(tool: str, names: Vec<str>, needles: Vec<str>) -> AgentSpec {
+    AgentSpec { tool: tool.clone(), names: names.clone(), needles: needles.clone() }
+}
+
+fn agent_specs() -> Vec<AgentSpec> {
+    let out: Vec<AgentSpec> = Vec.new()
+    out.push(make_agent("Claude Code", ["claude"], ["/.claude/", "/claude-code/"]))
+    out.push(make_agent("Codex", ["codex"], ["/.codex/", "/codex/"]))
+    out.push(make_agent("OpenCode", ["opencode"], ["/opencode/"]))
+    out.push(make_agent("Pi", ["pi"], []))
+    out.push(make_agent("DeepSeek", ["dsh", "deepseek"], ["/.dsh/"]))
+    out.push(make_agent("ZCode", ["zcode"], ["/zcode/"]))
+    out.push(make_agent("MiMo", ["mimo", "mimo-code"], ["/mimo"]))
+    out.push(make_agent("Antigravity", ["antigravity", "agy"], ["antigravity"]))
+    out.push(make_agent("Kiro", ["kiro", "kiro-cli"], ["/kiro"]))
+    out.push(make_agent("Cursor", ["cursor-agent"], ["/cursor-agent/"]))
+    out.push(make_agent("Copilot", ["copilot"], ["/copilot"]))
+    out
+}
+
+fn now_millis() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+fn parse_etime_ms(text: str, now_ms: i64) -> i64 {
+    let secs: i64 = 0
+    let days: i64 = 0
+    let rest = text.clone()
+    let dash = rest.find("-") ?? rest.len()
+    if dash < rest.len() {
+        days = rest[0..dash].parse_i64() ?? 0
+        rest = rest[dash + 1..rest.len()].clone()
+    }
+    let parts = rest.split(":")
+    let n = parts.len()
+    if n == 3 {
+        let h = parts[0].parse_i64() ?? 0
+        let m = parts[1].parse_i64() ?? 0
+        let s = parts[2].parse_i64() ?? 0
+        secs = days * 86400 + h * 3600 + m * 60 + s
+    } else if n == 2 {
+        let m = parts[0].parse_i64() ?? 0
+        let s = parts[1].parse_i64() ?? 0
+        secs = days * 86400 + m * 60 + s
+    } else if n > 0 {
+        secs = days * 86400 + (parts[n - 1].parse_i64() ?? 0)
+    }
+    now_ms - secs * 1000
+}
+
+fn strip_ext(name: str) -> str {
+    for ext in [".exe", ".cmd", ".bat", ".ps1", ".js", ".cjs", ".mjs"] {
+        if name.ends_with(ext) { return (name.strip_suffix(ext) ?? name).clone() }
+    }
+    name.clone()
+}
+
+fn basename_path(path: str) -> str {
+    let pos = path.rfind("/") ?? path.len()
+    if pos < path.len() { path[pos + 1..path.len()].clone() } else { path.clone() }
+}
+
+fn proc_name_for(command: str) -> str {
+    let tokens = command.split_whitespace()
+    if tokens.len() == 0 { return "".clone() }
+    let first = basename_path(tokens[0].clone())
+    strip_ext(std.text.ascii_lower_str(first))
+}
+
+pub fn load_processes() -> Result<Vec<ProcInfo>, str> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("ps")
+    std.sys.arg(mut cmd, "-Ao")
+    std.sys.arg(mut cmd, "pid=,ppid=,pcpu=,etime=,command=")
+    let out = try { std.sys.run_bytes(cmd, 8000000u64)? } catch { std.sys.IoError { .. } => return .Err("could not run ps") }
+    let text = std.text.from_utf8_lossy(out.stdout.view_of())
+    let now = now_millis()
+    let procs: Vec<ProcInfo> = Vec.new()
+    for line in text_lines(text) {
+        let tokens = line.split_whitespace()
+        if tokens.len() < 5 { continue }
+        let pid = tokens[0].parse_u64() ?? 0
+        let ppid = tokens[1].parse_u64() ?? 0
+        let cpu = std.num.parse_f64(tokens[2]) ?? 0.0
+        let start_ms = parse_etime_ms(tokens[3].clone(), now)
+        let command: str = ""
+        for i in 4..tokens.len() {
+            if i > 4 { command.push(" ") }
+            command.push(tokens[i].clone())
+        }
+        let lower = std.text.ascii_lower_str(command.clone())
+        procs.push(ProcInfo {
+            pid: pid.to_u32()
+            ppid: ppid.to_u32()
+            cpu: cpu.to_f32()
+            start_ms
+            name: proc_name_for(command.clone())
+            command
+            lower_command: lower
+        })
+    }
+    .Ok(procs)
+}
+
+fn candidate_tokens(proc: ProcInfo) -> (Vec<str>, Vec<str>) {
+    let names: Vec<str> = Vec.new()
+    let paths: Vec<str> = Vec.new()
+    names.push(proc.name.clone())
+    let tokens = proc.command.split_whitespace()
+    for i in 0..std.num.min<u64>(2, tokens.len()) {
+        let arg = std.text.ascii_lower_str(tokens[i].clone())
+        if arg.contains("/") || arg.contains("\\") {
+            names.push(strip_ext(basename_path(arg.clone())))
+            paths.push(arg)
+        } else {
+            names.push(strip_ext(arg))
+        }
+    }
+    (names, paths)
+}
+
+fn agent_for(proc: ProcInfo) -> Option<AgentSpec> {
+    let (names, paths) = candidate_tokens(proc.clone())
+    for agent in agent_specs() {
+        for want in agent.names {
+            for got in names.clone() {
+                if got == want { return .Some(agent.clone()) }
+            }
+        }
+    }
+    for agent in agent_specs() {
+        for needle in agent.needles {
+            if proc.lower_command.contains(needle) { return .Some(agent.clone()) }
+        }
+    }
+    .None
+}
+
+fn norm_path(path: str) -> str {
+    let trimmed = path.clone()
+    let trimmed2 = if trimmed.ends_with("/") { (trimmed.strip_suffix("/") ?? trimmed).clone() } else { trimmed }
+    std.text.ascii_lower_str(trimmed2)
+}
+
+fn flatten_sessions(node: Node, project: str, mut out: Vec<LogSession>) {
+    if node.kind == "session" {
+        let marker = node.path.rfind("|session:") ?? node.path.len()
+        let key = if marker < node.path.len() { node.path[marker + 9..node.path.len()].clone() } else { node.path.clone() }
+        out.push(LogSession { tool: node.tool.clone(), project: project.clone(), title: node.title.clone(), key, first_ts: node.first_ts, last_ts: node.last_ts })
+        return
+    }
+    let project2 = if node.kind == "project" { node.title.clone() } else { project }
+    for child in node.children { flatten_sessions(child, project2.clone(), mut out) }
+}
+
+pub fn detect(root: Node) -> Result<LiveReport, str> needs { std.sys.Process, std.sys.Clock } {
+    let now = now_millis()
+    let sessions: Vec<LogSession> = Vec.new()
+    flatten_sessions(root, "", mut sessions)
+    let procs = match load_processes() { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let matched: Vec<LiveSession> = Vec.new()
+    let unmatched: Vec<UnmatchedProcess> = Vec.new()
+    for proc in procs.clone() {
+        let agent = match agent_for(proc.clone()) { .Some(a) => a, .None => continue }
+        let location = location_of(procs.clone(), proc.pid)
+        let found = match match_session(agent.tool.clone(), proc.clone(), sessions.clone(), now) {
+            .Some(v) => v,
+            .None => {
+                unmatched.push(UnmatchedProcess {
+                    pid: proc.pid
+                    agent: agent.tool.clone()
+                    cpu_percent: proc.cpu
+                    location
+                    command: first_chars(proc.command.clone(), 100)
+                })
+                continue
+            }
+        }
+        let session = found.0
+        let kind = found.1
+        let idle_ms = std.num.max<i64>(now - session.last_ts, 0)
+        let status = live_status(session.last_ts, proc.cpu, now)
+        matched.push(LiveSession {
+            pids: [proc.pid]
+            agent: agent.tool.clone()
+            status: status.clone()
+            can_close: can_close(status)
+            matched_by: kind
+            session_key: session.key.clone()
+            project: session.project.clone()
+            title: session.title.clone()
+            last_message_ms: session.last_ts
+            idle_secs: idle_ms / 1000
+            cpu_percent: proc.cpu
+            location
+            started_secs_ago: (std.num.max<i64>(now - proc.start_ms, 0) / 1000).to_u64()
+        })
+    }
+    let collapsed = collapse_live(matched)
+    collapsed.sort_by { a, b =>
+        let ra = live_status_rank(a.status.clone())
+        let rb = live_status_rank(b.status.clone())
+        if ra != rb {
+            if ra > rb { .Less } else { .Greater }
+        } else if a.cpu_percent != b.cpu_percent {
+            if a.cpu_percent > b.cpu_percent { .Less } else { .Greater }
+        } else if a.last_message_ms != b.last_message_ms {
+            if a.last_message_ms > b.last_message_ms { .Less } else { .Greater }
+        } else { .Equal }
+    }
+    unmatched.sort_by { a, b =>
+        if a.cpu_percent > b.cpu_percent { .Less }
+        else if a.cpu_percent < b.cpu_percent { .Greater }
+        else { .Equal }
+    }
+    .Ok(LiveReport { generated_ms: now, matched: collapsed, unmatched })
+}
+
+fn match_session(tool: str, proc: ProcInfo, sessions: Vec<LogSession>, now: i64) -> Option<(LogSession, str)> {
+    let best: Option<(LogSession, u8, i64)> = .None
+    for session in sessions {
+        if session.tool != tool { continue }
+        let pos = session.key.rfind(":") ?? session.key.len()
+        let id = if pos < session.key.len() { session.key[pos + 1..session.key.len()].clone() } else { session.key.clone() }
+        let project = norm_path(session.project.clone())
+        let project_base = basename_path(project.clone())
+        let kind: u8 = 0
+        let score: i64 = 0
+        if id.len() >= 8 && proc.lower_command.contains(std.text.ascii_lower_str(id)) {
+            kind = 3
+            score = 10000000
+        } else if project.len() > 0 && (proc.lower_command.contains(project.clone()) || proc.lower_command.contains(project_base)) {
+            kind = 2
+            let distance = std.num.min<i64>((session.first_ts - proc.start_ms).abs() / 1000, 900000)
+            let active = session.last_ts >= proc.start_ms - LIVE_START_GRACE_MS
+            score = (if active { 2000000 } else { 1000000 }) - distance
+        } else if session.last_ts >= proc.start_ms - LIVE_START_GRACE_MS || session.last_ts >= now - LIVE_RECENT_MS {
+            kind = 1
+            score = 100000 + session.last_ts / 1000
+        } else {
+            continue
+        }
+        let better: bool = false
+        match best.clone() {
+            .None => better = true,
+            .Some(current) => {
+                if kind > current.1 { better = true }
+                else if kind == current.1 && score > current.2 { better = true }
+                else if kind == current.1 && score == current.2 && session.last_ts > current.0.last_ts { better = true }
+            }
+        }
+        if better {
+            best = .Some((session.clone(), kind, score))
+        }
+    }
+    match best {
+        .Some(v) => {
+            let label = if v.1 == 3 { "exact".clone() } else if v.1 == 2 { "project".clone() } else { "recent".clone() }
+            .Some((v.0, label))
+        }
+        .None => .None
+    }
+}
+
+fn collapse_live(rows: Vec<LiveSession>) -> Vec<LiveSession> {
+    let out: Vec<LiveSession> = Vec.new()
+    for row in rows {
+        let found: i64 = -1
+        for i in 0..out.len() {
+            if out[i].session_key == row.session_key { found = i.to_i64() }
+        }
+        if found < 0 {
+            out.push(row.clone())
+        } else {
+            let i = found.to_u64()
+            let existing = out[i].clone()
+            let pids = existing.pids.clone()
+            for pid in row.pids { pids.push(pid) }
+            pids.sort()
+            let unique: Vec<u32> = Vec.new()
+            for pid in pids {
+                let seen: bool = false
+                for have in unique.clone() { if have == pid { seen = true } }
+                if !seen { unique.push(pid) }
+            }
+            let status = if live_status_rank(row.status.clone()) > live_status_rank(existing.status.clone()) { row.status.clone() } else { existing.status.clone() }
+            let location = if existing.location == "zsh" || existing.location.len() == 0 { row.location.clone() } else { existing.location.clone() }
+            out[i] = LiveSession {
+                pids: unique
+                agent: existing.agent.clone()
+                status: status.clone()
+                can_close: can_close(status)
+                matched_by: existing.matched_by.clone()
+                session_key: existing.session_key.clone()
+                project: existing.project.clone()
+                title: existing.title.clone()
+                last_message_ms: existing.last_message_ms
+                idle_secs: existing.idle_secs
+                cpu_percent: existing.cpu_percent + row.cpu_percent
+                location
+                started_secs_ago: std.num.max<u64>(existing.started_secs_ago, row.started_secs_ago)
+            }
+        }
+    }
+    out
+}
+
+fn live_status(last_ts: i64, cpu: f32, now: i64) -> str {
+    let idle = now - last_ts
+    if idle <= LIVE_ACTIVE_MS || cpu >= 5.0 { "working".clone() }
+    else if idle >= LIVE_IDLE_MS { "idle".clone() }
+    else { "recent".clone() }
+}
+
+fn can_close(status: str) -> str {
+    if status == "working" { "no (busy)".clone() }
+    else if status == "idle" { "yes (at prompt)".clone() }
+    else { "maybe".clone() }
+}
+
+fn live_status_rank(status: str) -> u8 {
+    if status == "working" { 3 } else if status == "recent" { 2 } else if status == "idle" { 1 } else { 0 }
+}
+
+fn parent_of(procs: Vec<ProcInfo>, pid: u32) -> Option<u32> {
+    for p in procs {
+        if p.pid == pid {
+            if p.ppid != 0 { return .Some(p.ppid) } else { return .None }
+        }
+    }
+    .None
+}
+
+fn location_of(procs: Vec<ProcInfo>, pid: u32) -> str {
+    let current = parent_of(procs.clone(), pid)
+    let hops: u8 = 0
+    let fallback: str = ""
+    while hops < 12 {
+        let parent = match current { .Some(p) => p, .None => break }
+        hops += 1
+        match find_proc(procs.clone(), parent) {
+            .Some(proc) => {
+                if fallback.len() == 0 && proc.name != "login" { fallback = proc.name.clone() }
+                let label = known_location(proc.clone())
+                if label.len() > 0 { return label }
+                current = parent_of(procs.clone(), parent)
+            }
+            .None => break
+        }
+    }
+    fallback
+}
+
+fn find_proc(procs: Vec<ProcInfo>, pid: u32) -> Option<ProcInfo> {
+    for p in procs { if p.pid == pid { return .Some(p.clone()) } }
+    .None
+}
+
+fn known_location(proc: ProcInfo) -> str {
+    let hay = "${proc.name} ${proc.lower_command}"
+    let table = [
+        ("iterm", "iTerm2"), ("ghostty", "Ghostty"), ("wezterm", "WezTerm"),
+        ("alacritty", "Alacritty"), ("kitty", "kitty"), ("warp", "Warp"),
+        ("tabby", "Tabby"), ("hyper", "Hyper"), ("windowsterminal", "Windows Terminal"),
+        ("windows terminal", "Windows Terminal"), ("tmux", "tmux"), ("zellij", "Zellij"),
+        ("visual studio code", "VS Code"), ("code helper", "VS Code"), ("windsurf", "Windsurf"),
+        ("cursor", "Cursor"), ("zed", "Zed"), ("sublime", "Sublime Text"),
+        ("rex server", "Rex"), ("terminal", "Terminal"), ("screen", "screen"),
+    ]
+    for pair in table {
+        if hay.contains(pair.0) { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn pids_text(pids: Vec<u32>) -> str {
+    let out: str = ""
+    for i in 0..pids.len() {
+        if i > 0 { out.push(",") }
+        out.push("${pids[i]}")
+    }
+    out
+}
+
+pub fn ago(secs: i64) -> str {
+    if secs < 60 { "${secs}s" }
+    else if secs < 3600 { "${secs / 60}m" }
+    else if secs < 86400 { "${secs / 3600}h" }
+    else { "${secs / 86400}d" }
+}
+
+fn truncate_text(text: str, width: u64) -> str {
+    first_chars(text, width)
+}
+
+pub fn human_report(report: LiveReport) -> str {
+    let out: str = ""
+    let processes: u64 = 0
+    for session in report.matched.clone() { processes += session.pids.len() }
+    out.push("live sessions: ${report.matched.len()} across $processes processes, ${report.unmatched.len()} unmatched\n")
+    if report.matched.len() > 0 {
+        out.push("\nPIDS    AGENT        STATUS   BY       LAST   CPU   CLOSE           WHERE            PROJECT              SESSION\n")
+        for session in report.matched {
+            let title = if session.title.trim().len() == 0 { session.session_key.clone() } else { session.title.clone() }
+            out.push("${truncate_text(pids_text(session.pids), 7)} ${truncate_text(session.agent, 12)} ${truncate_text(session.status, 8)} ${truncate_text(session.matched_by, 8)} ${truncate_text(ago(session.idle_secs), 6)} ${truncate_text(std.text.fmt_f32_fixed(session.cpu_percent, 0), 5)}% ${truncate_text(session.can_close, 14)} ${truncate_text(session.location, 16)} ${truncate_text(basename_path(session.project), 20)} ${truncate_text(title, 40)}\n")
+        }
+    }
+    if report.unmatched.len() > 0 {
+        out.push("\nunmatched agent processes (no log session found)\nPID     AGENT        CPU   WHERE            COMMAND\n")
+        for proc in report.unmatched {
+            out.push("${proc.pid} ${truncate_text(proc.agent, 12)} ${std.text.fmt_f32_fixed(proc.cpu_percent, 0)}% ${truncate_text(proc.location, 16)} ${truncate_text(proc.command, 80)}\n")
+        }
+    }
+    out.push("\nstatus: working = writing or busy; idle = no writes for 2m, safe to close at the prompt\n")
+    out
+}
+
+pub fn report_text(root: Node, json: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let report = match detect(root) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if json { .Ok(std.json.encode(report)) } else { .Ok(human_report(report)) }
+}

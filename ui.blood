@@ -1,0 +1,1725 @@
+/// Native desktop interface built with Blood's `ui` package.
+namespace sessiontree
+
+const W: f32 = 1440.0
+const H: f32 = 900.0
+const SIDEBAR_W: f32 = 320.0
+const TOP_H: f32 = 52.0
+const STATUS_H: f32 = 28.0
+const NO_EVENT_KIND: u32 = 0u32
+const EVENT_CAP: u64 = 32u64
+const NO_EVENT: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+const PAGE_BG: u32 = 0x161618
+const PANEL_BG: u32 = 0x1f1f21
+const TOOLBAR_BG: u32 = 0x222224
+const CARD_BG: u32 = 0x2a2a2d
+const ELEVATED_BG: u32 = 0x343438
+const LINE_COLOR: u32 = 0x39393d
+const INK_COLOR: u32 = 0xf5f5f7
+const MUTED_COLOR: u32 = 0x98989f
+const TERTIARY_COLOR: u32 = 0x6e6e73
+const GREEN_COLOR: u32 = 0x30d158
+const AMBER_COLOR: u32 = 0xff9f0a
+const ACCENT_COLOR: u32 = 0x0a84ff
+const ACCENT_HI_COLOR: u32 = 0x409cff
+const RED_COLOR: u32 = 0xff453a
+
+@derive(Copy, Eq, Show)
+pub enum PanelMode { Contents, Review, Live }
+
+pub enum Action {
+    Scan
+    Refilter
+    ApplyCustom
+    RefreshLive
+    CopyReport
+    CopyCsv
+    CopySession
+    CopyShareText
+    Screenshot
+}
+
+pub enum Msg {
+    Select(str)
+    Enter(str)
+    Metric(Metric)
+    Range(TimeRange)
+    Query(str)
+    ProjectQuery(str)
+    Rescan
+    Up
+    Back
+    OpenCompare
+    CloseCompare
+    OpenShare
+    CloseShare
+    ToggleShareAgents
+    ToggleShareProjects
+    ToggleShareSessions
+    ToggleShareNumbers
+    OpenCustom
+    CloseCustom
+    CustomStart(str)
+    CustomEnd(str)
+    ApplyCustom
+    Panel(PanelMode)
+    RefreshLive
+    Dismiss(str)
+    RestoreDismissed
+    ViewFocus(Focus)
+    ClearFocus
+    SetLang(str)
+    CopySession
+    CopyReport
+    CopyCsv
+    CopyShareText
+    Screenshot
+    Nop
+}
+
+pub struct UiState {
+    pub raw: Snapshot = Snapshot {}
+    pub snapshot: Snapshot = Snapshot {}
+    pub scope: str = "root"
+    pub selection: str = "root"
+    pub metric: Metric = .Tokens
+    pub range: TimeRange = .All
+    pub query: str = ""
+    pub project_query: str = ""
+    pub panel: PanelMode = .Contents
+    pub compare_open: bool = false
+    pub share_open: bool = false
+    pub custom_open: bool = false
+    pub custom_start: str = ""
+    pub custom_end: str = ""
+    pub custom_error: str = ""
+    pub share_agents: bool = true
+    pub share_projects: bool = true
+    pub share_sessions: bool = true
+    pub share_numbers: bool = false
+    pub share_status: str = ""
+    pub message: str = ""
+    pub lang: str = "en"
+    pub dismissed: Vec<str> = []
+    pub focus: Option<Focus> = .None
+    pub live: Option<LiveReport> = .None
+    pub live_error: str = ""
+    pub insights: Vec<Insight> = []
+    pub chart: Vec<f64> = []
+    pub scanned_ms: u64 = 0
+    pub pricing_source: str = ""
+    pub actions: Vec<Action> = []
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000i64
+}
+
+pub fn run_ui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let sh = ui.Window.open(W, H, "SessionTree", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard { min_w_pt: 960.0, min_h_pt: 620.0 })
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let state = new_state()
+    let scene = ui.Scene.open<Msg>(2048u64, W, H)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENT_CAP, NO_EVENT)
+    let text = ui.OutlineText { advance: 8.0 }
+    let open = true
+    while open {
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, EVENT_CAP)
+            for i in 0..EVENT_CAP { into[i] = NO_EVENT }
+            sh.poll_inputs_with(8u64, mut into, mut scene, mut state, text, draw, on)
+        }
+        if !open { break }
+        let changed = process_actions(mut state, sh)
+        if changed { scene.invalidate() }
+        let kind = scene.step_host_with(state, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+    0u8
+}
+
+fn new_state() -> UiState needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let s = UiState {}
+    let env_lang = std.sys.Env.var("SESSIONTREE_LANG") ?? std.sys.Env.var("LANG") ?? ""
+    if env_lang.starts_with("zh") { s.lang = "zh".clone() }
+    else if env_lang.starts_with("ja") { s.lang = "ja".clone() }
+    do_scan(mut s)
+    s
+}
+
+fn do_scan(mut s: UiState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let result = scan()
+    s.raw = result.snapshot.clone()
+    s.pricing_source = result.pricing_source
+    s.scanned_ms = result.snapshot.scanned_ms
+    let msg: str = ""
+    if s.lang == "zh" { msg = "已更新 · ${result.snapshot.scanned_ms} ms" }
+    else if s.lang == "ja" { msg = "更新しました · ${result.snapshot.scanned_ms} ms" }
+    else { msg = "Updated in ${result.snapshot.scanned_ms} ms" }
+    s.message = msg
+    rebuild_filtered(mut s)
+}
+
+fn rebuild_filtered(mut s: UiState) needs { std.sys.Clock } {
+    let now = now_ms()
+    let focus_paths: Option<Vec<str>> = match s.focus {
+        .Some(f) => .Some(f.paths.clone())
+        .None => .None
+    }
+    s.snapshot = s.raw.filtered_with(s.range, now, focus_paths)
+    if find(s.snapshot.root.clone(), s.scope.clone()) is .None { s.scope = "root".clone() }
+    if find(s.snapshot.root.clone(), s.selection.clone()) is .None { s.selection = s.scope.clone() }
+    let current = current_node(s)
+    let end = s.range.chart_end(now)
+    if s.range.chart_days() == 1 {
+        s.chart = hourly_series(current, s.metric, end)
+    } else {
+        s.chart = daily_series(current, s.metric, s.range.chart_days(), end)
+    }
+    s.insights = insights(s.raw.filtered(s.range, now))
+}
+
+pub fn current_node(s: UiState) -> Node {
+    match find(s.snapshot.root.clone(), s.scope.clone()) {
+        .Some(n) => n
+        .None => s.snapshot.root.clone()
+    }
+}
+
+pub fn selected_node(s: UiState) -> Node {
+    match find(s.snapshot.root.clone(), s.selection.clone()) {
+        .Some(n) => n
+        .None => current_node(s)
+    }
+}
+
+fn update(mut s: UiState, move msg: Msg) {
+    match msg {
+        .Select(path) => {
+            match find(s.snapshot.root.clone(), path.clone()) {
+                .Some(node) => {
+                    if node.kind == "session" {
+                        s.selection = path.clone()
+                    } else if s.selection == path {
+                        enter_node(mut s, path)
+                    } else {
+                        if node.kind == "project" { s.project_query = "".clone() }
+                        s.selection = path
+                    }
+                }
+                .None => {}
+            }
+        }
+        .Enter(path) => enter_node(mut s, path)
+        .Metric(metric) => s.metric = metric
+        .Range(range) => {
+            s.focus = .None
+            s.range = range
+            s.actions.push(.Refilter)
+        }
+        .Query(text) => s.query = text.clone()
+        .ProjectQuery(text) => s.project_query = text.clone()
+        .Rescan => s.actions.push(.Scan)
+        .Up => up_node(mut s)
+        .Back => back_node(mut s)
+        .OpenCompare => s.compare_open = true
+        .CloseCompare => s.compare_open = false
+        .OpenShare => {
+            s.share_open = true
+            s.share_status = tr(s.lang.clone(), "share.ready")
+        }
+        .CloseShare => s.share_open = false
+        .ToggleShareAgents => s.share_agents = !s.share_agents
+        .ToggleShareProjects => s.share_projects = !s.share_projects
+        .ToggleShareSessions => s.share_sessions = !s.share_sessions
+        .ToggleShareNumbers => s.share_numbers = !s.share_numbers
+        .OpenCustom => {
+            let now = s.range.chart_end(0)
+            s.custom_error = "".clone()
+            s.custom_start = utc_date(now)
+            s.custom_end = utc_date(now)
+            s.custom_open = true
+        }
+        .CloseCustom => s.custom_open = false
+        .CustomStart(text) => s.custom_start = text.clone()
+        .CustomEnd(text) => s.custom_end = text.clone()
+        .ApplyCustom => s.actions.push(.ApplyCustom)
+        .Panel(mode) => {
+            s.panel = mode
+            if mode is .Live { s.actions.push(.RefreshLive) }
+        }
+        .RefreshLive => s.actions.push(.RefreshLive)
+        .Dismiss(key) => {
+            if !vec_contains(s.dismissed.clone(), key.clone()) { s.dismissed.push(key) }
+        }
+        .RestoreDismissed => s.dismissed = Vec.new()
+        .ViewFocus(focus) => {
+            s.focus = .Some(focus)
+            s.query = "".clone()
+            s.panel = .Contents
+            s.scope = "root".clone()
+            s.selection = "root".clone()
+            s.actions.push(.Refilter)
+        }
+        .ClearFocus => {
+            s.focus = .None
+            s.actions.push(.Refilter)
+        }
+        .SetLang(tag) => {
+            if s.lang == "en" { s.lang = "zh".clone() }
+            else if s.lang == "zh" { s.lang = "ja".clone() }
+            else { s.lang = "en".clone() }
+        }
+        .CopySession => s.actions.push(.CopySession)
+        .CopyReport => s.actions.push(.CopyReport)
+        .CopyCsv => s.actions.push(.CopyCsv)
+        .CopyShareText => s.actions.push(.CopyShareText)
+        .Screenshot => s.actions.push(.Screenshot)
+        .Nop => {}
+    }
+}
+
+fn enter_node(mut s: UiState, path: str) {
+    match find(s.snapshot.root.clone(), path.clone()) {
+        .Some(node) => {
+            if node.kind == "session" {
+                s.selection = path.clone()
+            } else {
+                s.scope = path.clone()
+                s.selection = path.clone()
+            }
+        }
+        .None => {}
+    }
+}
+
+fn up_node(mut s: UiState) {
+    let trail = ancestors(s.snapshot.root.clone(), s.scope.clone())
+    if trail.len() > 1 {
+        let parent = trail[trail.len() - 2].clone()
+        enter_node(mut s, parent.path)
+    }
+}
+
+fn back_node(mut s: UiState) {
+    let current = current_node(s)
+    if s.selection != current.path {
+        s.selection = current.path
+    } else {
+        up_node(mut s)
+    }
+}
+
+fn vec_contains(items: Vec<str>, key: str) -> bool {
+    for item in items { if item == key { return true } }
+    false
+}
+
+fn process_actions(mut s: UiState, sh: ui.Window) -> bool needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks
+} {
+    if s.actions.len() == 0 { return false }
+    let pending = s.actions.clone()
+    s.actions = Vec.new()
+    for act in pending {
+        match act {
+            .Scan => do_scan(mut s)
+            .Refilter => rebuild_filtered(mut s)
+            .ApplyCustom => {
+                let parsed = parse_custom_range(s.custom_start.clone(), s.custom_end.clone())
+                match parsed {
+                    .Ok(range) => {
+                        s.custom_open = false
+                        s.focus = .None
+                        s.range = range
+                        rebuild_filtered(mut s)
+                    }
+                    .Err(error) => s.custom_error = error
+                }
+            }
+            .RefreshLive => {
+                let root = s.raw.root.clone()
+                match detect(root) {
+                    .Ok(report) => {
+                        s.live = .Some(report)
+                        s.live_error = "".clone()
+                    }
+                    .Err(error) => s.live_error = error
+                }
+            }
+            .CopyReport => {
+                let node = current_node(s)
+                let text = markdown(node, s.range.title(), s.metric, s.metric.label(), s.pricing_source.clone())
+                let ok = sh.clipboard_write(text)
+                s.share_status = if ok { tr(s.lang.clone(), "share.ready") } else { tr(s.lang.clone(), "share.save_failed") }
+                s.message = if s.lang == "zh" { "已复制报告".clone() } else if s.lang == "ja" { "レポートをコピーしました".clone() } else { "Report copied to clipboard.".clone() }
+            }
+            .CopyCsv => {
+                let node = current_node(s)
+                let text = csv(node)
+                let ok = sh.clipboard_write(text)
+                s.message = if ok { if s.lang == "zh" { "已复制 CSV".clone() } else { "CSV copied to clipboard.".clone() } } else { "Could not copy CSV".clone() }
+            }
+            .CopySession => {
+                let node = selected_node(s)
+                let text = session_summary(node)
+                let ok = sh.clipboard_write(text)
+                s.message = if ok { tr(s.lang.clone(), "state.copied_session") } else { "Could not copy session".clone() }
+            }
+            .CopyShareText => {
+                let text = share_summary(s)
+                let ok = sh.clipboard_write(text)
+                s.share_status = if ok { tr(s.lang.clone(), "share.ready") } else { "Could not copy".clone() }
+                s.message = if ok { "Copied share summary.".clone() } else { "Could not copy".clone() }
+            }
+            .Screenshot => {
+                let dir = match app_dir() { .Some(d) => d, .None => "/tmp".clone() }
+                let _ = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => () }
+                let path = "$dir/sessiontree-share.png"
+                if sh.screenshot(path.clone()) {
+                    s.share_status = "Saved $path".clone()
+                    s.message = "Saved screenshot to $path".clone()
+                } else {
+                    s.share_status = "Could not capture the window".clone()
+                }
+            }
+        }
+    }
+    true
+}
+
+fn share_summary(s: UiState) -> str {
+    let lang = s.lang.clone()
+    let out: str = ""
+    out.push("# SessionTree share summary\n\n")
+    out.push("- Period: ${s.range.title()}\n")
+    out.push("- Metric: ${s.metric.label()}\n\n")
+    let root = s.snapshot.root.clone()
+    let ai: u64 = 0
+    for agent in root.children {
+        ai += 1
+        let agent_name = if s.share_agents { "Agent $ai".clone() } else { agent.name.clone() }
+        out.push("## $agent_name\n\n")
+        let pi: u64 = 0
+        for project in agent.children {
+            pi += 1
+            let project_name = if s.share_projects { "Project $pi".clone() } else { project.name.clone() }
+            let value = if s.share_numbers { "•••".clone() } else { s.metric.value(project.clone()) }
+            out.push("- $project_name · ${value} · ${if s.share_numbers { "•••".clone() } else { count(project.sessions) }} sessions\n")
+            let si: u64 = 0
+            for session in project.children {
+                si += 1
+                if si > 30 { break }
+                let session_name = if s.share_sessions { "Session $si".clone() } else { session.name.clone() }
+                let sval = if s.share_numbers { "•••".clone() } else { s.metric.value(session.clone()) }
+                out.push("  - $session_name · $sval\n")
+            }
+        }
+        out.push("\n")
+    }
+    out.push("---\nGenerated by SessionTree; nothing was uploaded. Costs are estimates.\n")
+    out
+}
+
+fn on(mut s: UiState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg)
+    move cmds
+}
+
+pub fn run_app() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    run_ui()
+}
+
+
+fn c_ink(a: f32) -> ui.Color { ui.Color.from_rgb(INK_COLOR, a) }
+fn c_muted(a: f32) -> ui.Color { ui.Color.from_rgb(MUTED_COLOR, a) }
+fn c_tertiary(a: f32) -> ui.Color { ui.Color.from_rgb(TERTIARY_COLOR, a) }
+fn c_rgb(v: u32, a: f32) -> ui.Color { ui.Color.from_rgb(v, a) }
+fn c_accent(a: f32) -> ui.Color { ui.Color.from_rgb(ACCENT_COLOR, a) }
+fn c_white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a) }
+
+fn symbol(mut v: ui.View<Msg>, key: str, name: str, box_pt: f32, pt_size: f32, color: ui.Color) {
+    v.system_symbol(key, name, box_pt, pt_size, ui.FACE_MEDIUM, ui.IconTint.Color { color })
+}
+
+fn put_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    let st = v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+    v.text(key, text, st)
+}
+
+fn char_count(text: str) -> u64 {
+    let n: u64 = 0
+    for _ch in text.chars() { n += 1 }
+    n
+}
+
+fn fit_chars(text: str, max_px: f32, size: f32) -> str {
+    let max_chars = (max_px / (size * 0.58)).to_u64()
+    if max_chars == 0u64 { return "".clone() }
+    let total = char_count(text.clone())
+    if total <= max_chars { return text.clone() }
+    if max_chars <= 1u64 { return "…".clone() }
+    let head = first_chars(text, max_chars - 1u64)
+    "${head}…"
+}
+
+fn segmented_box(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 8.0
+        bg: .Some(c_rgb(0x2b2b2e, 1.0))
+        border_w: 1.0
+        border: .Some(c_rgb(0x3a3a3e, 1.0))
+        pad: ui.Insets.all(2.0)
+    })
+}
+
+fn chip_btn(mut v: ui.View<Msg>, key: str, label: str, active: bool, move msg: Msg) {
+    let bg = if active { c_rgb(0x59595e, 1.0) } else { c_rgb(0x000000, 0.0) }
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(bg)
+        hover_bg: .Some(if active { c_rgb(0x67676d, 1.0) } else { c_white(0.08) })
+        pressed_bg: .Some(c_rgb(0x707077, 1.0))
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let color = if active { c_ink(1.0) } else { c_muted(0.95) }
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(25.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        put_text(mut v, "t", label, 11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, color)
+    }
+    v.on_click(move msg)
+}
+
+fn action_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(c_rgb(0x3a3a3e, 1.0))
+        hover_bg: .Some(c_rgb(0x48484d, 1.0))
+        pressed_bg: .Some(c_rgb(0x54545a, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.10))
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(29.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        put_text(mut v, "t", label, 11.5, ui.FACE_MEDIUM, c_ink(0.95))
+    }
+    v.on_click(move msg)
+}
+
+fn primary_btn(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(c_rgb(ACCENT_COLOR, 1.0))
+        hover_bg: .Some(c_rgb(ACCENT_HI_COLOR, 1.0))
+        pressed_bg: .Some(c_rgb(0x0070e0, 1.0))
+        pad: ui.Insets.xy(12.0, 5.0)
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(29.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        put_text(mut v, "t", label, 11.5, ui.FACE_SEMIBOLD, ui.Color.from_rgb(0xffffff, 1.0))
+    }
+    v.on_click(move msg)
+}
+
+fn soft_btn(mut v: ui.View<Msg>, key: str, label: str, accent: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(if accent { c_accent(0.20) } else { c_white(0.07) })
+        hover_bg: .Some(if accent { c_accent(0.30) } else { c_white(0.13) })
+        pressed_bg: .Some(if accent { c_accent(0.38) } else { c_white(0.20) })
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let fg = if accent { c_rgb(ACCENT_HI_COLOR, 1.0) } else { c_ink(0.88) }
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        put_text(mut v, "t", label, 10.5, ui.FACE_MEDIUM, fg)
+    }
+    v.on_click(move msg)
+}
+
+fn toolbar_btn(mut v: ui.View<Msg>, key: str, label: str, icon_name: str, primary: bool, move msg: Msg) {
+    let bg = if primary { c_rgb(ACCENT_COLOR, 1.0) } else { c_rgb(0x343438, 1.0) }
+    let hover = if primary { c_rgb(ACCENT_HI_COLOR, 1.0) } else { c_rgb(0x424247, 1.0) }
+    let pressed = if primary { c_rgb(0x0070e0, 1.0) } else { c_rgb(0x4c4c52, 1.0) }
+    let fg = if primary { ui.Color.from_rgb(0xffffff, 1.0) } else { c_ink(0.95) }
+    let st = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(bg)
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(pressed)
+        border_w: 1.0
+        border: .Some(if primary { c_white(0.16) } else { c_white(0.08) })
+        pad: ui.Insets.xy(9.0, 4.0)
+    })
+    v.col(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.row("inner", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            symbol(mut v, "i", icon_name, 15.0, 12.0, fg)
+            put_text(mut v, "t", label, 11.5, ui.FACE_MEDIUM, fg)
+        }
+    }
+    v.on_click(move msg)
+}
+
+fn icon_btn(mut v: ui.View<Msg>, key: str, icon_name: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(c_white(0.06))
+        hover_bg: .Some(c_white(0.13))
+        pressed_bg: .Some(c_white(0.20))
+        pad: ui.Insets.all(5.0)
+    })
+    v.col(key, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "i", icon_name, 15.0, 12.0, c_ink(0.88))
+    }
+    v.on_click(move msg)
+}
+
+fn panel_tab(mut v: ui.View<Msg>, key: str, label: str, count: u64, active: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(if active { c_white(0.14) } else { c_white(0.0) })
+        hover_bg: .Some(c_white(0.09))
+        pressed_bg: .Some(c_white(0.18))
+        pad: ui.Insets.xy(5.0, 4.0)
+    })
+    let fg = if active { c_ink(1.0) } else { c_muted(0.95) }
+    v.col(key, ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.row("r", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            put_text(mut v, "t", label, 11.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, fg)
+            if count > 0u64 {
+                let pill = v.style(ui.Style {
+                    radius: 7.0, bg: .Some(if active { c_accent(0.85) } else { c_white(0.12) }),
+                    pad: ui.Insets.xy(5.0, 1.0)
+                })
+                v.col("pill", ui.Box { w: .Hug, h: .Fixed(15.0), align: .Center, justify: .Center, style: pill }) { mut v =>
+                    put_text(mut v, "c", "${count}", 9.0, ui.FACE_SEMIBOLD, if active { ui.Color.from_rgb(0xffffff, 1.0) } else { c_ink(0.85) })
+                }
+            }
+        }
+    }
+    v.on_click(move msg)
+}
+
+fn tool_icon_btn(mut v: ui.View<Msg>, key: str, icon_name: str, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(c_white(0.0))
+        hover_bg: .Some(c_white(0.10))
+        pressed_bg: .Some(c_white(0.16))
+        pad: ui.Insets.all(0.0)
+    })
+    v.col(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        symbol(mut v, "i", icon_name, 18.0, 14.0, c_ink(0.86))
+    }
+    v.on_click(move msg)
+}
+
+fn toolbar_metric(mut v: ui.View<Msg>, s: UiState, lang: str) {
+    let box_st = segmented_box(mut v)
+    v.row("metrics", ui.Box { w: .Hug, h: .Fixed(31.0), gap: 2.0, align: .Center, style: box_st }) { mut v =>
+        chip_btn(mut v, "m0", tr(lang.clone(), "metric.tokens"), s.metric is .Tokens, .Metric(.Tokens))
+        chip_btn(mut v, "m1", tr(lang.clone(), "metric.cost"), s.metric is .Cost, .Metric(.Cost))
+        chip_btn(mut v, "m2", tr(lang.clone(), "metric.messages"), s.metric is .Messages, .Metric(.Messages))
+    }
+}
+
+fn toolbar_range(mut v: ui.View<Msg>, s: UiState, lang: str) {
+    let box_st = segmented_box(mut v)
+    let custom_active = s.range is .Custom { .. }
+    v.row("ranges", ui.Box { w: .Hug, h: .Fixed(31.0), gap: 1.0, align: .Center, style: box_st }) { mut v =>
+        chip_btn(mut v, "r0", tr(lang.clone(), "range.all"), s.range is .All, .Range(.All))
+        chip_btn(mut v, "r1", tr(lang.clone(), "range.1d"), s.range is .Last1, .Range(.Last1))
+        chip_btn(mut v, "r2", tr(lang.clone(), "range.7d"), s.range is .Last7, .Range(.Last7))
+        chip_btn(mut v, "r3", tr(lang.clone(), "range.30d"), s.range is .Last30, .Range(.Last30))
+        chip_btn(mut v, "r4", tr(lang.clone(), "range.90d"), s.range is .Last90, .Range(.Last90))
+        chip_btn(mut v, "r5", tr(lang.clone(), "range.custom"), custom_active, .OpenCustom)
+    }
+}
+
+fn search_field(mut v: ui.View<Msg>, s: UiState, lang: str) {
+    let row_st = v.style(ui.Style {
+        radius: 8.0
+        bg: .Some(c_rgb(0x2d2d30, 1.0))
+        border_w: 1.0
+        border: .Some(c_rgb(0x3e3e42, 1.0))
+        pad: ui.Insets.xy(8.0, 0.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .None
+        border_w: 0.0
+        pad: ui.Insets.xy(0.0, 0.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        color: .Some(c_ink(0.95))
+        caret_ink: .Some(c_rgb(ACCENT_COLOR, 1.0))
+    })
+    v.row("searchbox", ui.Box { w: .Fixed(250.0), h: .Fixed(30.0), gap: 5.0, align: .Center, style: row_st }) { mut v =>
+        symbol(mut v, "sicon", "magnifyingglass", 14.0, 12.0, c_muted(0.95))
+        v.field("query", tr(lang.clone(), "search.placeholder"), s.query.clone(), ui.FieldSpec {
+            w: .Fill, h: .Fixed(26.0), style: field_st
+        }, |move text| .Query(move text))
+    }
+}
+
+fn draw_toolbar(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let lead: f32 = if std.os.macos() { 78.0 } else { 14.0 }
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_rgb(TOOLBAR_BG, 1.0))
+        border_w: 1.0
+        border: .Some(c_rgb(0x323236, 1.0))
+        pad: ui.Insets { left: lead, right: 14.0, top: 0.0, bottom: 0.0 }
+    })
+    let mark_st = v.style(ui.Style {
+        radius: 6.0
+        gradient: .Some(ui.Gradient { from: c_rgb(0x0a84ff, 1.0), to: c_rgb(0x5e5ce6, 1.0), vertical: true, rim_alpha: 0.35 })
+    })
+    v.row("toolbar", ui.Box { h: .Fixed(TOP_H), gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.col("mark", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: mark_st }) { mut v =>
+            symbol(mut v, "s", "chart.bar.fill", 17.0, 12.0, ui.Color.from_rgb(0xffffff, 1.0))
+        }
+        put_text(mut v, "title", "SessionTree", 16.0, ui.FACE_SEMIBOLD, c_ink(0.98))
+        search_field(mut v, s, lang.clone())
+        v.space()
+        tool_icon_btn(mut v, "share", "square.and.arrow.up", .OpenShare)
+        tool_icon_btn(mut v, "rescan", "arrow.clockwise", .Rescan)
+        tool_icon_btn(mut v, "up", "chevron.up", .Up)
+        tool_icon_btn(mut v, "compare", "chart.bar.xaxis", .OpenCompare)
+        toolbar_btn(mut v, "lang", short_code(lang.clone()), "globe", false, .SetLang(lang.clone()))
+        toolbar_metric(mut v, s, lang.clone())
+    }
+}
+
+
+fn map_header(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let sep_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MEDIUM), color: .Some(c_tertiary(0.95)) })
+    let crumb_st = v.style(ui.Style {
+        radius: 5.0
+        pad: ui.Insets.xy(5.0, 2.0)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(c_rgb(GREEN_COLOR, 1.0))
+        hover_bg: .Some(c_accent(0.14))
+    })
+    let sum_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_MEDIUM)
+        color: .Some(c_muted(0.95))
+    })
+    let trail = ancestors(s.snapshot.root.clone(), s.scope.clone())
+    let cur = current_node(s)
+    let summary = "${count(cur.sessions)} sessions · ${compact(cur.tokens())} tokens · ${cost_text(cur)}"
+    v.row("mapheader", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center }) { mut v =>
+        v.text("lead", "›", sep_st)
+        for i in 0..trail.len() {
+            let node = trail[i].clone()
+            if i > 0 { v.text("sep$i", "›", sep_st) }
+            let label = if node.kind == "root" { tr(lang.clone(), "root.all_sessions") }
+                else if node.kind == "project" { node.title.clone() }
+                else { node.name.clone() }
+            v.col("c$i", ui.Box { w: .Hug, style: crumb_st }) { mut v =>
+                v.text("t", fit_chars(label, 180.0, 12.0), crumb_st)
+            }
+            v.on_click(.Enter(node.path.clone()))
+        }
+        v.space()
+        toolbar_range(mut v, s, lang.clone())
+        v.text("sum", summary, sum_st)
+    }
+}
+
+
+fn legend(mut v: ui.View<Msg>, s: UiState, map_w: f32) {
+    let lang = s.lang.clone()
+    let text_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(c_muted(0.95)) })
+    let agents = s.snapshot.root.children.clone()
+    let hint = if s.metric is .Tokens { "area = tokens · color = agent" }
+        else if s.metric is .Cost { "area = cost · color = agent" }
+        else { "area = messages · color = agent" }
+    let limit = std.num.min<u64>(9, agents.len())
+    let per_item = if limit == 0u64 { 80.0 } else {
+        std.num.clamp<f32>((map_w - 220.0 - (limit.to_f32() * 14.0)) / limit.to_f32(), 52.0, 120.0)
+    }
+    v.row("legend", ui.Box { h: .Fixed(20.0), gap: 7.0, align: .Center }) { mut v =>
+        for i in 0..limit {
+            let agent = agents[i].clone()
+            let dot_st = v.style(ui.Style { radius: 3.0, bg: .Some(c_rgb(agent_color(agent.tool.clone()), 1.0)) })
+            v.rect("dot$i", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot_st })
+            let label = "${agent.name} ${count(agent.sessions)}"
+            v.text("name$i", fit_chars(label, per_item, 9.5), text_st)
+        }
+        v.space()
+        v.text("hint", fit_chars(hint, 180.0, 9.5), v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_REGULAR), color: .Some(c_tertiary(0.95)) }))
+    }
+}
+
+fn sorted_nodes(nodes: Vec<Node>, metric: Metric) -> Vec<Node> {
+    let list = nodes.clone()
+    list.sort_by { a, b => metric_cmp_desc(metric, a, b) }
+    list
+}
+
+fn tile_node(
+    mut v: ui.View<Msg>, node: Node, metric: Metric, levels: u8, depth: u8,
+    width: f32, height: f32, selected: str, lang: str,
+) {
+    let color = tile_color(node.clone(), depth)
+    let selected_here = node.path == selected
+    let st = v.style(ui.Style {
+        radius: 5.0
+        bg: .Some(c_rgb(color, if depth <= 1u8 { 0.17 } else { 0.11 }))
+        hover_bg: .Some(c_rgb(color, 0.27))
+        pressed_bg: .Some(c_rgb(color, 0.34))
+        border_w: 1.0
+        border: .Some(if selected_here { c_white(0.88) } else { c_rgb(color, 0.34) })
+        clip_children: true
+        pad: ui.Insets.all(4.0)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, if selected_here { ui.FACE_BOLD } else { ui.FACE_SEMIBOLD })
+        color: .Some(c_ink(0.96))
+    })
+    let value_st = v.style(ui.Style {
+        font: ui.Font.sized(10.0, ui.FACE_TABULAR_MONO)
+        color: .Some(c_ink(0.72))
+    })
+    let has_kids = !node.is_leaf() && depth < levels && width > 96.0 && height > 70.0
+    let show_label = width > 46.0 && height > 20.0
+    v.col("tile:${node.path}", ui.Box { w: .Fixed(width), h: .Fixed(height), gap: 2.0, style: st }) { mut v =>
+        if show_label {
+            v.row("head", ui.Box { h: .Fixed(15.0), gap: 4.0, align: .Center }) { mut v =>
+                let room = if width > 92.0 { width - 66.0 } else { width - 12.0 }
+                v.text("n", fit_chars(node.name.clone(), room, 11.0), name_st)
+                if width > 92.0 {
+                    v.space()
+                    v.text("v", metric.value(node.clone()), value_st)
+                }
+            }
+        }
+        if has_kids {
+            let kids = sorted_nodes(bounded_children(node.clone(), metric), metric)
+            let inner_w = (width - 8.0).max(1.0)
+            let inner_h = (height - 21.0).max(1.0)
+            v.col("kids", ui.Box { w: .Fixed(inner_w), h: .Fixed(inner_h) }) { mut v =>
+                draw_mosaic(mut v, kids, inner_w, inner_h, metric, levels, depth + 1, selected.clone(), lang.clone())
+            }
+        }
+    }
+    v.on_click(.Select(node.path.clone()))
+}
+
+fn draw_mosaic(
+    mut v: ui.View<Msg>, nodes: Vec<Node>, width: f32, height: f32, metric: Metric,
+    levels: u8, depth: u8, selected: str, lang: str,
+) {
+    if nodes.len() == 0 || width < 2.0 || height < 2.0 { return }
+    let ordered = sorted_nodes(nodes, metric)
+    if ordered.len() == 1 {
+        let node = ordered[0].clone()
+        tile_node(mut v, node, metric, levels, depth, width, height, selected, lang)
+        return
+    }
+    let total: f64 = 0.0
+    for n in ordered.clone() { total += metric.weight(n) }
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    while at < ordered.len() - 1 && sum < total / 2.0 {
+        sum += metric.weight(ordered[at].clone())
+        at += 1
+    }
+    if at == 0 { at = 1 }
+    if at >= ordered.len() { at = ordered.len() - 1 }
+    let ratio: f32 = (sum / total).to_f32()
+    let first = ordered.slice(0, at)
+    let second = ordered.slice(at, ordered.len())
+    if width >= height {
+        let w1 = std.num.max<f32>(width * ratio, 1.0)
+        let w2 = std.num.max<f32>(width - w1, 1.0)
+        v.row("split_row_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+            v.col("a", ui.Box { w: .Fixed(w1), h: .Fixed(height) }) { mut v =>
+                draw_mosaic(mut v, first, w1, height, metric, levels, depth, selected.clone(), lang.clone())
+            }
+            v.col("b", ui.Box { w: .Fixed(w2), h: .Fixed(height) }) { mut v =>
+                draw_mosaic(mut v, second, w2, height, metric, levels, depth, selected.clone(), lang.clone())
+            }
+        }
+    } else {
+        let h1 = std.num.max<f32>(height * ratio, 1.0)
+        let h2 = std.num.max<f32>(height - h1, 1.0)
+        v.col("split_col_$depth", ui.Box { w: .Fixed(width), h: .Fixed(height) }) { mut v =>
+            v.row("a", ui.Box { w: .Fixed(width), h: .Fixed(h1) }) { mut v =>
+                draw_mosaic(mut v, first, width, h1, metric, levels, depth, selected.clone(), lang.clone())
+            }
+            v.row("b", ui.Box { w: .Fixed(width), h: .Fixed(h2) }) { mut v =>
+                draw_mosaic(mut v, second, width, h2, metric, levels, depth, selected.clone(), lang.clone())
+            }
+        }
+    }
+}
+
+fn treemap(mut v: ui.View<Msg>, s: UiState, map_w: f32, map_h: f32) {
+    let lang = s.lang.clone()
+    let map_st = v.style(ui.Style {
+        bg: .Some(c_rgb(0x111113, 1.0))
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(c_white(0.07))
+        clip_children: true
+    })
+    let cur = current_node(s)
+    v.col("treemap", ui.Box { w: .Fixed(map_w), h: .Fixed(map_h), style: map_st }) { mut v =>
+        if cur.kind == "session" {
+            v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.space()
+                symbol(mut v, "es", "doc.text", 36.0, 28.0, c_muted(0.55))
+                put_text(mut v, "empty", tr(lang.clone(), "empty.single_session"), 18.0, ui.FACE_SEMIBOLD, c_ink(0.85))
+                v.space()
+            }
+        } else {
+            let kids = bounded_children(cur.clone(), s.metric)
+            if kids.len() == 0 {
+                v.col("emptywrap", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.space()
+                    symbol(mut v, "es", "square.stack.3d.up", 38.0, 30.0, c_muted(0.5))
+                    put_text(mut v, "empty", tr(lang.clone(), "empty.no_sessions"), 20.0, ui.FACE_SEMIBOLD, c_ink(0.88))
+                    put_text(mut v, "hint", tr(lang.clone(), "empty.reads"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+                    v.space()
+                }
+            } else {
+                let levels: u8 = if cur.kind == "root" || cur.kind == "agent" { 3u8 } else { 1u8 }
+                draw_mosaic(mut v, kids, map_w, map_h, s.metric, levels, 1u8, s.selection.clone(), lang)
+            }
+        }
+    }
+}
+
+fn search_hits(root: Node, query: str, metric: Metric) -> Vec<Node> {
+    let needle = std.text.ascii_lower_str(query.trim().clone())
+    let hits: Vec<Node> = Vec.new()
+    if needle.len() == 0 { return hits }
+    for agent in root.children {
+        // agents
+        let an = std.text.ascii_lower_str(agent.name.clone())
+        let ascore: u8 = if an.starts_with(needle.clone()) { 3 } else if an.contains(needle.clone()) { 2 } else { 0 }
+        if ascore > 0 { hits.push(agent.clone()) }
+        for project in agent.children {
+            let pn = std.text.ascii_lower_str(project.name.clone())
+            let extra_p = std.text.ascii_lower_str(project.title.clone())
+            let pscore: u8 = if pn.starts_with(needle.clone()) { 3 } else if pn.contains(needle.clone()) { 2 }
+                else if extra_p.contains(needle.clone()) { 1 } else { 0 }
+            if pscore > 0 { hits.push(project.clone()) }
+            for session in project.children {
+                let sn = std.text.ascii_lower_str(session.name.clone())
+                let extra = std.text.ascii_lower_str("${session.title} ${session.model} ${session.file}")
+                let sscore: u8 = if sn.starts_with(needle.clone()) { 3 } else if sn.contains(needle.clone()) { 2 }
+                    else if extra.contains(needle.clone()) { 1 } else { 0 }
+                if sscore > 0 {
+                    // stash score not available; keep appended then sort by metric only
+                    hits.push(session.clone())
+                }
+            }
+        }
+    }
+    hits.sort_by { a, b => metric_cmp_desc(metric, a, b) }
+    let limit = std.num.min<u64>(60, hits.len())
+    hits.slice(0, limit)
+}
+
+fn activity_chart(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let heading_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+    let meta_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_MEDIUM), color: .Some(c_muted(0.9)) })
+    let series = s.chart.clone()
+    let peak: f64 = 0.0
+    for value in series.clone() { peak = std.num.max<f64>(peak, value) }
+    let label = if s.range is .All { tr(lang.clone(), "activity.last_30") }
+        else if s.range is .Custom { .. } { tr(lang.clone(), "activity.custom") }
+        else { "${s.range.chart_days()} days" }
+    v.col("activity", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, h: .Fixed(16.0) }) { mut v =>
+            v.text("h", tr(lang.clone(), "activity.heading"), heading_st)
+            v.space()
+            v.text("l", label, meta_st)
+        }
+        let n = series.len()
+        let gap: f32 = if n > 55 { 0.0 } else { 1.0 }
+        v.row("bars", ui.Box { h: .Fixed(42.0), gap: gap, align: .End }) { mut v =>
+            let bar_w = if n == 0 { 2.0 } else { std.num.max<f32>(1.0, 292.0 / n.to_f32()) }
+            for i in 0..n {
+                let value = series[i]
+                let frac = if peak <= 0.0 { 0.05f32 } else { (value / peak).to_f32() }
+                let h = std.num.max<f32>(42.0 * frac, if value > 0.0 { 2.0 } else { 1.0 })
+                let color = if value <= 0.0 { c_white(0.08) } else { c_rgb(GREEN_COLOR, 1.0) }
+                let st = v.style(ui.Style { bg: .Some(color), radius: 1.5 })
+                v.rect("b$i", ui.Box { w: .Fixed(bar_w), h: .Fixed(h), style: st })
+            }
+        }
+    }
+}
+
+fn stat_block(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let l_st = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+    let v_st = v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.95)) })
+    v.col(key, ui.Box { gap: 2.0, w: .Fixed(138.0) }) { mut v =>
+        v.text("l", label, l_st)
+        v.text("v", fit_chars(value.clone(), 134.0, 12.5), v_st)
+    }
+}
+
+fn stat_plain(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let l_st = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+    let v_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.95)) })
+    v.col(key, ui.Box { gap: 2.0, w: .Fixed(142.0) }) { mut v =>
+        v.text("l", label, l_st)
+        v.text("v", fit_chars(value, 140.0, 13.0), v_st)
+    }
+}
+
+fn stat_card(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let card_st = v.style(ui.Style {
+        radius: 8.0
+        bg: .Some(c_rgb(0x27272a, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.05))
+        pad: ui.Insets.all(9.0)
+    })
+    let l_st = v.style(ui.Style { font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.95)) })
+    let v_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.96)) })
+    v.col(key, ui.Box { gap: 3.0, w: .Fill, style: card_st }) { mut v =>
+        v.text("l", label, l_st)
+        v.text("v", fit_chars(value, 132.0, 14.0), v_st)
+    }
+}
+
+fn signal_text(sig: SessionSignals, lang: str) -> str {
+    let out: str = ""
+    if sig.auto_compactions > 0 {
+        out.push("Compactions ${sig.compactions} (${sig.auto_compactions} auto) · ")
+    } else {
+        out.push("Compactions ${sig.compactions} · ")
+    }
+    out.push("Turns ${sig.turns} · Cache miss turns ${sig.cache_miss_turns} · Limits ${sig.rate_limit_events}")
+    if sig.error_kinds.len() > 0 {
+        out.push(" · Errors ")
+        for pair in sig.error_kinds { out.push("${pair.0}:${pair.1} ") }
+    }
+    out
+}
+
+fn details_page(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let node = selected_node(s)
+    let cur = current_node(s)
+    let title_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+    let value_st = v.style(ui.Style { font: ui.Font.sized(32.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+    let section_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_ink(0.82)) })
+    v.col("details", ui.Box { gap: 10.0 }) { mut v =>
+        if s.selection != cur.path {
+            v.row("backrow", ui.Box { align: .Center }) { mut v =>
+                let st = v.style(ui.Style {
+                    radius: 6.0, bg: .Some(c_white(0.06)), hover_bg: .Some(c_white(0.12)), pad: ui.Insets.xy(7.0, 4.0)
+                })
+                v.row("back", ui.Box { w: .Hug, gap: 4.0, align: .Center, style: st }) { mut v =>
+                    symbol(mut v, "i", "chevron.left", 13.0, 10.0, c_accent(1.0))
+                    put_text(mut v, "t", tr(lang.clone(), "action.back"), 11.0, ui.FACE_MEDIUM, c_accent(1.0))
+                }
+                v.on_click(.Back)
+            }
+        }
+        v.col("titleblock", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("name", fit_chars(node.name.clone(), 300.0, 19.0), title_st)
+            let subtitle = if node.kind == "session" {
+                if node.title.len() == 0 { node.file.clone() } else { node.title.clone() }
+            } else if node.kind == "project" { node.title.clone() } else { "${node.tool} · ${node.children.len()} projects" }
+            v.text("sub", subtitle, sub_st)
+        }
+        v.text("value", s.metric.value(node.clone()), value_st)
+        v.row("r1", ui.Box { gap: 8.0 }) { mut v =>
+            stat_card(mut v, "s1", tr(lang.clone(), "stat.sessions"), count(node.sessions))
+            stat_card(mut v, "s2", tr(lang.clone(), "stat.messages"), count(node.messages))
+        }
+        v.row("r2", ui.Box { gap: 8.0 }) { mut v =>
+            stat_card(mut v, "s3", tr(lang.clone(), "stat.input"), compact(node.input))
+            stat_card(mut v, "s4", tr(lang.clone(), "stat.output"), compact(node.output))
+        }
+        v.row("r3", ui.Box { gap: 8.0 }) { mut v =>
+            stat_card(mut v, "s5", tr(lang.clone(), "stat.cost"), cost_text(node.clone()))
+            stat_card(mut v, "s6", tr(lang.clone(), "stat.model"), if node.model.len() == 0 { "—".clone() } else { node.model.clone() })
+        }
+        v.row("r4", ui.Box { gap: 8.0 }) { mut v =>
+            stat_card(mut v, "s7", tr(lang.clone(), "stat.cache_read"), compact(node.cache_read))
+            stat_card(mut v, "s8", tr(lang.clone(), "stat.cache_write"), compact(node.cache_write))
+        }
+        v.row("r5", ui.Box { gap: 8.0 }) { mut v =>
+            stat_card(mut v, "s9", tr(lang.clone(), "stat.last"), utc_stamp(node.last_ts))
+            stat_card(mut v, "s10", tr(lang.clone(), "stat.span"), utc_span(node.first_ts, node.last_ts))
+        }
+        match node.signals {
+            .Some(sig) => {
+                let card_st = v.style(ui.Style {
+                    radius: 9.0, bg: .Some(c_rgb(0x27272a, 1.0)), border_w: 1.0, border: .Some(c_white(0.05)),
+                    pad: ui.Insets.all(10.0)
+                })
+                v.col("signals", ui.Box { gap: 5.0, style: card_st }) { mut v =>
+                    v.text("sighead", tr(lang.clone(), "signals.heading"), section_st)
+                    v.text("sigbody", signal_text(sig, lang.clone()), body_st)
+                    v.text("signote", tr(lang.clone(), "signals.note"), sub_st)
+                }
+            }
+            .None => {}
+        }
+        if node.kind == "session" {
+            action_btn(mut v, "copysession", tr(lang.clone(), "action.copy_session"), .CopySession)
+        }
+        if node.kind == "project" {
+            let field_st = v.style(ui.Style {
+                bg: .Some(c_rgb(0x2d2d30, 1.0)), border_w: 1.0, border: .Some(c_rgb(0x3e3e42, 1.0))
+                radius: 7.0, pad: ui.Insets.xy(8.0, 3.0)
+                font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(c_ink(0.95))
+                caret_ink: .Some(c_accent(1.0))
+            })
+            v.field("pq", tr(lang.clone(), "search.project_placeholder"), s.project_query.clone(), ui.FieldSpec {
+                w: .Fill, h: .Fixed(28.0), style: field_st
+            }, |move text| .ProjectQuery(move text))
+            let query = std.text.ascii_lower_str(s.project_query.trim().clone())
+            let list = node.children.clone()
+            list.sort_by { a, b => metric_cmp_desc(s.metric, a, b) }
+            let limit = std.num.min<u64>(40, list.len())
+            for i in 0..limit {
+                let child = list[i].clone()
+                if query.len() > 0 {
+                    let hay = std.text.ascii_lower_str("${child.name} ${child.title} ${child.model} ${child.file}")
+                    if !hay.contains(query.clone()) { continue }
+                }
+                list_row(mut v, child, s.metric, s.selection.clone(), i, true)
+            }
+        }
+        v.text("file", fit_chars(node.file.clone(), 300.0, 10.5), sub_st)
+    }
+}
+
+fn list_row(mut v: ui.View<Msg>, node: Node, metric: Metric, selected: str, index: u64, enter_on_click: bool) {
+    let active = node.path == selected
+    let row_st = v.style(ui.Style {
+        radius: 7.0
+        bg: .Some(if active { c_accent(0.18) } else { c_white(0.0) })
+        hover_bg: .Some(if active { c_accent(0.24) } else { c_white(0.06) })
+        pressed_bg: .Some(c_white(0.10))
+        pad: ui.Insets.xy(6.0, 6.0)
+    })
+    let name_st = v.style(ui.Style {
+        font: ui.Font.sized(12.0, if active { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM })
+        color: .Some(c_ink(0.95))
+    })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(c_muted(0.9)) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_TABULAR_MONO), color: .Some(c_muted(0.95)) })
+    let sub = if node.kind == "session" {
+        if node.model.len() == 0 { node.title.clone() } else { node.model.clone() }
+    } else if node.kind == "agent" { "${node.children.len()} projects" } else { "${node.sessions} sessions" }
+    let bar_st = v.style(ui.Style { radius: 2.0, bg: .Some(c_rgb(agent_color(node.tool.clone()), 1.0)) })
+    v.row("row${node.path}", ui.Box { gap: 9.0, align: .Center, style: row_st }) { mut v =>
+        v.col("bar", ui.Box { w: .Fixed(3.0), h: .Fixed(28.0), style: bar_st }) { mut _v => {} }
+        v.col("meta", ui.Box { gap: 2.0, w: .Fill }) { mut v =>
+            v.text("n", fit_chars(node.name.clone(), 180.0, 12.0), name_st)
+            v.text("s", fit_chars(sub, 180.0, 10.0), sub_st)
+        }
+        v.text("v", metric.value(node.clone()), val_st)
+    }
+    if enter_on_click {
+        v.on_click(.Enter(node.path.clone()))
+    } else {
+        v.on_click(.Select(node.path.clone()))
+    }
+}
+
+fn contents_panel(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let cur = current_node(s)
+    let head_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.92)) })
+    if s.query.trim().len() > 0 {
+        let hits = search_hits(s.snapshot.root.clone(), s.query.clone(), s.metric)
+        v.row("shead", ui.Box { align: .Center }) { mut v =>
+            v.text("h", tr(lang.clone(), "search.heading"), head_st)
+            v.space()
+            v.text("c", "${hits.len()} results", v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(c_muted(0.9)) }))
+        }
+        if hits.len() == 0 {
+            v.col("emptywrap", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 28.0, bottom: 20.0 } }) { mut v =>
+                symbol(mut v, "es", "magnifyingglass", 28.0, 22.0, c_muted(0.5))
+                put_text(mut v, "empty", tr(lang.clone(), "search.empty"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+            }
+        }
+        for i in 0..hits.len() {
+            list_row(mut v, hits[i].clone(), s.metric, s.selection.clone(), i, false)
+        }
+        return
+    }
+    if s.selection != cur.path {
+        details_page(mut v, s)
+        return
+    }
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_muted(0.95)) })
+    let value_st = v.style(ui.Style { font: ui.Font.sized(34.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+    let hint_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_REGULAR), color: .Some(c_tertiary(0.95)) })
+    let title = if cur.kind == "root" { tr(lang.clone(), "panel.overview") } else { cur.name.clone() }
+    let summary = if cur.kind == "root" { tr(lang.clone(), "summary.all_scope") }
+        else if cur.kind == "agent" { tr(lang.clone(), "summary.agent_scope") }
+        else if cur.kind == "project" { cur.title.clone() }
+        else { cur.name.clone() }
+    v.col("scopeblock", ui.Box { gap: 3.0 }) { mut v =>
+        v.text("head", title, head_st)
+        v.text("scope", summary, sub_st)
+        v.text("value", s.metric.value(cur.clone()), value_st)
+    }
+    let root_weight = s.metric.weight(s.snapshot.root.clone()).max(1.0)
+    let frac = std.num.clamp<f32>(s.metric.weight(cur.clone()).to_f32() / root_weight.to_f32(), 0.0, 1.0)
+    let track_st = v.style(ui.Style { radius: 2.0, bg: .Some(c_white(0.10)), clip_children: true })
+    let fill_st = v.style(ui.Style { radius: 2.0, bg: .Some(c_rgb(GREEN_COLOR, 1.0)) })
+    v.col("meter", ui.Box { w: .Fixed(292.0), h: .Fixed(3.0), style: track_st }) { mut v =>
+        v.rect("fill", ui.Box { w: .Fixed(std.num.max<f32>(292.0 * frac, 2.0)), h: .Fixed(3.0), style: fill_st })
+    }
+    v.row("stats1", ui.Box { gap: 8.0 }) { mut v =>
+        stat_plain(mut v, "a", tr(lang.clone(), "stat.sessions"), count(cur.sessions))
+        stat_plain(mut v, "b", tr(lang.clone(), "stat.messages"), count(cur.messages))
+    }
+    v.row("stats2", ui.Box { gap: 8.0 }) { mut v =>
+        stat_plain(mut v, "c", tr(lang.clone(), "stat.in_out"), "${compact(cur.input)} / ${compact(cur.output)}")
+        stat_plain(mut v, "d", tr(lang.clone(), "stat.cost"), cost_text(cur.clone()))
+    }
+    v.row("stats3", ui.Box { gap: 8.0 }) { mut v =>
+        stat_plain(mut v, "e", tr(lang.clone(), "stat.cache"), compact(cur.cache()))
+        stat_plain(mut v, "f", tr(lang.clone(), "stat.span"), utc_span(cur.first_ts, cur.last_ts))
+    }
+    v.text("hint", tr(lang.clone(), "summary.map_hint"), hint_st)
+    let line_st = v.style(ui.Style { bg: .Some(c_white(0.07)) })
+    v.rect("line1", ui.Box { h: .Fixed(1.0), style: line_st })
+    activity_chart(mut v, s)
+    v.rect("line2", ui.Box { h: .Fixed(1.0), style: line_st })
+    let heading = if cur.kind == "root" { tr(lang.clone(), "heading.agents") }
+        else if cur.kind == "agent" { tr(lang.clone(), "heading.projects") }
+        else { tr(lang.clone(), "heading.sessions") }
+    v.row("listhead", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.text("h", heading, head_st)
+        v.space()
+        v.text("c", count(cur.children.len()), v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(c_muted(0.9)) }))
+    }
+    let children = bounded_children(cur.clone(), s.metric)
+    if children.len() == 0 {
+        v.col("emptywrap", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 24.0, bottom: 20.0 } }) { mut v =>
+            symbol(mut v, "es", "tray", 28.0, 22.0, c_muted(0.5))
+            put_text(mut v, "empty", tr(lang.clone(), "empty.nothing_below"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+        }
+    }
+    for i in 0..children.len() {
+        list_row(mut v, children[i].clone(), s.metric, s.selection.clone(), i, true)
+    }
+}
+
+fn insight_title(v: Insight, lang: str) -> str {
+    match v.kind {
+        .Compaction => "${v.project} · ${v.count} long sessions"
+        .Restart => "${v.count} sessions look like restarts in ${v.project}"
+        .CacheMiss => "${v.count} sessions re-sent large uncached context"
+        .Errors => "${v.count} sessions hit rate limits or auth errors"
+    }
+}
+
+fn insight_detail(v: Insight) -> str {
+    match v.kind {
+        .Compaction => if v.auto_compactions > 0 {
+            "Summarized older messages ${v.auto_compactions} times automatically; max ${compact(v.max_pre_tokens)} tokens before summarizing."
+        } else {
+            "Summarized older messages; max ${compact(v.max_pre_tokens)} tokens before summarizing."
+        }
+        .Restart => "Started within 15 minutes of a session that compacted or errored"
+        .CacheMiss => "Cache hit rate ${std.text.fmt_f64_fixed(v.cache_hit_rate ?? 0.0, 2)} · check context changes or restarts"
+        .Errors => "${v.rate_limit_events} rate limits · ${v.api_errors} auth errors"
+    }
+}
+
+fn insight_confidence(c: Confidence) -> str {
+    match c { .Confirmed => "Confirmed", .Likely => "Likely", .Possible => "Possible" }
+}
+
+fn review_panel(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let head_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.96)) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.9)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.95)) })
+    let body_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+    v.col("review-head", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("rhead", ui.Box { align: .Center }) { mut v =>
+            v.text("h", tr(lang.clone(), "panel.review"), head_st)
+            v.space()
+            v.text("r", s.range.title(), sub_st)
+        }
+        v.text("note", tr(lang.clone(), "review.coverage_note"), sub_st)
+    }
+    if s.dismissed.len() > 0 {
+        v.row("dismissed", ui.Box { align: .Center }) { mut v =>
+            v.text("d", "${s.dismissed.len()} dismissed", sub_st)
+            v.space()
+            soft_btn(mut v, "restore", tr(lang.clone(), "review.restore"), false, .RestoreDismissed)
+        }
+    }
+    let visible: Vec<Insight> = Vec.new()
+    for insight in s.insights.clone() {
+        if !vec_contains(s.dismissed.clone(), insight.key()) { visible.push(insight.clone()) }
+    }
+    if visible.len() == 0 {
+        v.col("emptywrap", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 26.0, bottom: 20.0 } }) { mut v =>
+            symbol(mut v, "es", "checkmark.seal", 28.0, 22.0, c_muted(0.5))
+            put_text(mut v, "empty", tr(lang.clone(), "review.empty"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+        }
+    }
+    for i in 0..visible.len() {
+        let insight = visible[i].clone()
+        let card_st = v.style(ui.Style {
+            radius: 10.0, bg: .Some(c_rgb(0x27272a, 1.0)), border_w: 1.0, border: .Some(c_white(0.05))
+            pad: ui.Insets.all(11.0)
+        })
+        let sev_color = match insight.severity {
+            .Critical => c_rgb(RED_COLOR, 1.0),
+            .Warning => c_rgb(AMBER_COLOR, 1.0),
+            .Info => c_rgb(GREEN_COLOR, 1.0),
+        }
+        v.col("ic$i", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+            v.row("top", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                let sev_st = v.style(ui.Style { bg: .Some(sev_color), radius: 2.0 })
+                v.col("sev", ui.Box { w: .Fixed(3.0), h: .Fixed(16.0), style: sev_st }) { mut _v => {} }
+                v.text("t", insight_title(insight.clone(), lang.clone()), title_st)
+                v.space()
+                v.text("c", insight_confidence(insight.confidence), v.style(ui.Style {
+                    font: ui.Font.sized(9.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9))
+                }))
+            }
+            v.text("d", insight_detail(insight.clone()), body_st)
+            let evidence = if insight.models.len() > 0 { std.text.join(insight.models.clone(), ", ") } else { insight.project_title.clone() }
+            if evidence.len() > 0 {
+                v.text("e", fit_chars(evidence, 290.0, 10.0), v.style(ui.Style {
+                    font: ui.Font.sized(10.0, ui.FACE_REGULAR), color: .Some(c_tertiary(0.95))
+                }))
+            }
+            v.row("acts", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                soft_btn(mut v, "dismiss", tr(lang.clone(), "review.dismiss"), false, .Dismiss(insight.key()))
+                soft_btn(mut v, "view", tr(lang.clone(), "review.view"), true, .ViewFocus(insight.focus()))
+            }
+        }
+    }
+}
+
+fn live_panel(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let head_st = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.96)) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.9)) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.95)) })
+    v.col("live-head", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("lhead", ui.Box { align: .Center }) { mut v =>
+            v.text("h", tr(lang.clone(), "panel.live"), head_st)
+            v.space()
+            soft_btn(mut v, "refresh", tr(lang.clone(), "live.refresh"), false, .RefreshLive)
+        }
+        v.text("note", tr(lang.clone(), "live.note"), sub_st)
+    }
+    if s.live_error.len() > 0 {
+        put_text(mut v, "err", "Live: ${s.live_error}", 10.5, ui.FACE_REGULAR, c_rgb(AMBER_COLOR, 1.0))
+    }
+    match s.live {
+        .Some(report) => {
+            if report.matched.len() == 0 && report.unmatched.len() == 0 {
+                v.col("emptywrap", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 26.0, bottom: 20.0 } }) { mut v =>
+                    symbol(mut v, "es", "bolt.horizontal", 28.0, 22.0, c_muted(0.5))
+                    put_text(mut v, "empty", tr(lang.clone(), "live.empty"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+                }
+            }
+            for i in 0..report.matched.len() {
+                let row = report.matched[i].clone()
+                let card_st = v.style(ui.Style {
+                    radius: 10.0, bg: .Some(c_rgb(0x27272a, 1.0)), border_w: 1.0, border: .Some(c_white(0.05)),
+                    pad: ui.Insets.all(10.0)
+                })
+                let dot_color = if row.status == "working" { c_rgb(GREEN_COLOR, 1.0) }
+                    else if row.status == "recent" { c_rgb(AMBER_COLOR, 1.0) } else { c_muted(0.65) }
+                let dot_st = v.style(ui.Style { bg: .Some(dot_color), radius: 4.0 })
+                v.col("lm$i", ui.Box { gap: 4.0, style: card_st }) { mut v =>
+                    v.row("r1", ui.Box { gap: 7.0, align: .Center }) { mut v =>
+                        v.col("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st }) { mut _v => {} }
+                        v.text("agent", row.agent, sub_st)
+                        v.space()
+                        v.text("status", row.status, v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_MEDIUM), color: .Some(dot_color) }))
+                    }
+                    let title = if row.title.trim().len() == 0 { row.session_key.clone() } else { row.title.clone() }
+                    v.text("title", fit_chars(title, 285.0, 12.0), title_st)
+                    let meta = "${row.project} · ${row.location} · idle ${ago(row.idle_secs)} · pid ${pids_text(row.pids)}"
+                    v.text("meta", fit_chars(meta, 290.0, 10.5), sub_st)
+                }
+            }
+            if report.unmatched.len() > 0 {
+                put_text(mut v, "um", "${report.unmatched.len()} unmatched processes", 10.5, ui.FACE_SEMIBOLD, c_ink(0.9))
+                for i in 0..report.unmatched.len() {
+                    let proc = report.unmatched[i].clone()
+                    let line = "${proc.agent} · pid ${proc.pid} · ${proc.location} · ${proc.command}"
+                    v.text("lu$i", fit_chars(line, 295.0, 10.0), sub_st)
+                }
+            }
+        }
+        .None => {
+            v.col("loading", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 0.0, right: 0.0, top: 22.0, bottom: 16.0 } }) { mut v =>
+                symbol(mut v, "sp", "arrow.clockwise", 24.0, 18.0, c_muted(0.6))
+                put_text(mut v, "t", tr(lang.clone(), "live.loading"), 11.5, ui.FACE_REGULAR, c_muted(0.9))
+            }
+        }
+    }
+}
+
+fn sources_footer(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let line_st = v.style(ui.Style { bg: .Some(c_white(0.07)) })
+    let pad_st = v.style(ui.Style {
+        bg: .Some(c_rgb(PANEL_BG, 1.0))
+        pad: ui.Insets { left: 12.0, right: 12.0, top: 8.0, bottom: 10.0 }
+    })
+    let head_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+    let name_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_ink(0.92)) })
+    let val_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_TABULAR_MONO), color: .Some(c_muted(0.9)) })
+    v.rect("src-line", ui.Box { h: .Fixed(1.0), style: line_st })
+    v.col("sources", ui.Box { gap: 5.0, style: pad_st }) { mut v =>
+        v.text("h", tr(lang.clone(), "sources.heading"), head_st)
+        let agents = s.snapshot.root.children.clone()
+        let limit = std.num.min<u64>(10, agents.len())
+        for i in 0..limit {
+            let agent = agents[i].clone()
+            let dot_st = v.style(ui.Style { radius: 4.0, bg: .Some(c_rgb(agent_color(agent.tool.clone()), 1.0)) })
+            v.row("src$i", ui.Box { h: .Fixed(16.0), gap: 6.0, align: .Center }) { mut v =>
+                v.col("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st }) { mut _v => {} }
+                v.text("n", agent.name.clone(), name_st)
+                v.space()
+                v.text("v", count(agent.sessions), val_st)
+            }
+        }
+    }
+}
+
+fn sidebar(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let side_st = v.style(ui.Style {
+        bg: .Some(c_rgb(PANEL_BG, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.07))
+    })
+    let tabs_st = v.style(ui.Style {
+        bg: .Some(c_rgb(0x1c1c1f, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.06))
+        radius: 8.0
+        pad: ui.Insets.all(2.0)
+    })
+    let review_count: u64 = 0
+    for insight in s.insights.clone() {
+        if !vec_contains(s.dismissed.clone(), insight.key()) { review_count += 1 }
+    }
+    let live_count = match s.live { .Some(r) => r.matched.len(), .None => 0u64 }
+    v.col("sidebar", ui.Box { w: .Fixed(SIDEBAR_W), h: .Fill, style: side_st }) { mut v =>
+        v.col("tabs-wrap", ui.Box { pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 6.0 } }) { mut v =>
+            v.row("tabs", ui.Box { h: .Fixed(30.0), gap: 2.0, align: .Center, style: tabs_st }) { mut v =>
+                panel_tab(mut v, "tabc", tr(lang.clone(), "panel.contents"), 0u64, s.panel is .Contents, .Panel(.Contents))
+                panel_tab(mut v, "tabr", tr(lang.clone(), "panel.review"), review_count, s.panel is .Review, .Panel(.Review))
+                panel_tab(mut v, "tabl", tr(lang.clone(), "panel.live"), live_count, s.panel is .Live, .Panel(.Live))
+            }
+        }
+        v.scroll("side-scroll", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+            v.col("side-pad", ui.Box { gap: 9.0, style: v.style(ui.Style {
+                pad: ui.Insets { left: 12.0, right: 12.0, top: 6.0, bottom: 12.0 }
+            }) }) { mut v =>
+                match s.panel {
+                    .Contents => contents_panel(mut v, s)
+                    .Review => review_panel(mut v, s)
+                    .Live => live_panel(mut v, s)
+                }
+            }
+        }
+        sources_footer(mut v, s)
+    }
+}
+
+fn statusbar(mut v: ui.View<Msg>, s: UiState) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_rgb(0x1b1b1d, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.07))
+        pad: ui.Insets.xy(14.0, 4.0)
+    })
+    let text_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+    let faint_st = v.style(ui.Style { font: ui.Font.sized(10.5, ui.FACE_REGULAR), color: .Some(c_tertiary(0.95)) })
+    let root = s.snapshot.root.clone()
+    let summary = "${s.range.title()} · ${count(root.sessions)} sessions · ${count(root.messages)} messages · ${compact(root.tokens())} tokens · ${compact(root.cache())} cache · ${cost_text(root)}"
+    let shortcuts = if std.os.macos() { "⌘R Rescan · Esc Back" } else { "Ctrl+R Rescan · Esc Back" }
+    v.row("statusbar", ui.Box { h: .Fixed(STATUS_H), align: .Center, style: bar_st }) { mut v =>
+        v.text("summary", summary, text_st)
+        v.space()
+        v.text("message", s.message.clone(), text_st)
+        v.space()
+        v.text("shortcuts", shortcuts, faint_st)
+    }
+}
+
+fn draw_app(mut v: ui.View<Msg>, s: UiState, vw: f32, vh: f32) {
+    let root_st = v.style(ui.Style { bg: .Some(c_rgb(PAGE_BG, 1.0)) })
+    let map_pad_st = v.style(ui.Style {
+        pad: ui.Insets { left: 10.0, right: 10.0, top: 10.0, bottom: 10.0 }
+    })
+    let map_w = std.num.max<f32>(vw - SIDEBAR_W - 20.0, 100.0)
+    let map_h = std.num.max<f32>(vh - TOP_H - STATUS_H - 20.0 - 28.0 - 20.0 - 16.0, 120.0)
+    v.stack("win", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+            draw_toolbar(mut v, s)
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                v.col("maparea", ui.Box { h: .Fill, gap: 8.0, style: map_pad_st }) { mut v =>
+                    map_header(mut v, s)
+                    legend(mut v, s, map_w)
+                    treemap(mut v, s, map_w, map_h)
+                }
+                sidebar(mut v, s)
+            }
+            statusbar(mut v, s)
+        }
+        if s.compare_open { compare_dialog(mut v, s) }
+        if s.share_open { share_dialog(mut v, s) }
+        if s.custom_open { custom_dialog(mut v, s) }
+    }
+}
+
+fn draw(s: UiState, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true }, .Rescan)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { ctrl: true }, .Rescan)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true, shift: true }, .OpenShare)
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { ctrl: true, shift: true }, .OpenShare)
+    draw_app(mut v, s, vp.w, vp.h)
+}
+
+fn overlay_parts(mut v: ui.View<Msg>) -> (ui.StyleId, ui.StyleId, ui.StyleId) {
+    let layer_st = v.style(ui.Style { overlay: true, blocks_input: true })
+    let backdrop_st = v.style(ui.Style { bg: .Some(c_rgb(0x000000, 0.55)) })
+    let card_st = v.style(ui.Style {
+        radius: 14.0
+        bg: .Some(c_rgb(0x242427, 1.0))
+        border_w: 1.0
+        border: .Some(c_white(0.12))
+        shadow_blur: 34.0
+        shadow_dy: 10.0
+        shadow_alpha: 0.45
+        pad: ui.Insets.all(18.0)
+    })
+    (layer_st, backdrop_st, card_st)
+}
+
+fn compare_dialog(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let dw: f32 = 960.0
+    let dh: f32 = 560.0
+    let parts = overlay_parts(mut v)
+    let layer_st = parts.0
+    let backdrop_st = parts.1
+    let card_st = parts.2
+    v.stack("compare-overlay", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseCompare)
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed(1.0), .Fixed((v.vp().h - dh) / 2.0))
+            v.row("middle", ui.Box {}) { mut v =>
+                v.spacer("left", .Fixed((v.vp().w - dw) / 2.0), .Fixed(1.0))
+                v.col("dialog", ui.Box { w: .Fixed(dw), h: .Fixed(dh), gap: 12.0, style: card_st }) { mut v =>
+                    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+                    let head_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+                    let body_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(c_ink(0.92)) })
+                    let num_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_TABULAR_MONO), color: .Some(c_ink(0.86)) })
+                    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+                    v.row("ch", ui.Box { align: .Center }) { mut v =>
+                        v.text("t", tr(lang.clone(), "compare.title"), title_st)
+                        v.space()
+                        icon_btn(mut v, "close", "xmark", .CloseCompare)
+                    }
+                    v.row("intro-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                        let intro = tr(lang.clone(), "compare.intro").replace("%{range}", s.range.title())
+                        v.text("intro", fit_chars(intro, 640.0, 11.0), sub_st)
+                        v.space()
+                        toolbar_metric(mut v, s, lang.clone())
+                    }
+                    let agents = s.snapshot.root.children.clone()
+                    agents.sort_by { a, b => metric_cmp_desc(s.metric, a, b) }
+                    let cols_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 2.0) })
+                    v.row("cols", ui.Box { gap: 10.0, align: .Center, style: cols_st }) { mut v =>
+                        v.col("c0", ui.Box { w: .Fixed(300.0) }) { mut v => v.text("h", tr(lang.clone(), "compare.agent"), head_st) }
+                        for label in ["compare.sessions", "compare.input", "compare.output", "compare.cache", "compare.cost", "compare.msgs"] {
+                            v.col("hc:$label", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("h", tr(lang.clone(), label), head_st) }
+                        }
+                    }
+                    for i in 0..agents.len() {
+                        let agent = agents[i].clone()
+                        let row_st = v.style(ui.Style {
+                            radius: 7.0
+                            bg: .Some(c_white(0.0))
+                            hover_bg: .Some(c_white(0.07))
+                            pressed_bg: .Some(c_white(0.12))
+                            pad: ui.Insets.xy(10.0, 6.0)
+                        })
+                        v.row("crow$i", ui.Box { gap: 10.0, align: .Center, style: row_st }) { mut v =>
+                            let dot_st = v.style(ui.Style { radius: 4.0, bg: .Some(c_rgb(agent_color(agent.tool.clone()), 1.0)) })
+                            v.col("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: dot_st }) { mut _v => {} }
+                            v.col("name", ui.Box { w: .Fixed(282.0) }) { mut v =>
+                                v.text("n", fit_chars(agent.name.clone(), 278.0, 12.0), body_st)
+                            }
+                            v.col("v0", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", count(agent.sessions), num_st) }
+                            v.col("v1", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", compact(agent.input), num_st) }
+                            v.col("v2", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", compact(agent.output), num_st) }
+                            v.col("v3", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", compact(agent.cache()), num_st) }
+                            v.col("v4", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", cost_text(agent.clone()), num_st) }
+                            v.col("v5", ui.Box { w: .Fixed(86.0) }) { mut v => v.text("v", count(agent.messages), num_st) }
+                        }
+                        v.on_click(.Enter(agent.path.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_row(mut v: ui.View<Msg>, key: str, label: str, detail: str, checked: bool, move msg: Msg) {
+    let row_st = v.style(ui.Style {
+        radius: 8.0
+        hover_bg: .Some(c_white(0.06))
+        pressed_bg: .Some(c_white(0.10))
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let box_st = v.style(ui.Style {
+        radius: 5.0
+        border_w: 1.0
+        border: .Some(if checked { c_accent(0.0) } else { c_white(0.28) })
+        bg: .Some(if checked { c_accent(1.0) } else { c_white(0.03) })
+    })
+    v.row(key, ui.Box { gap: 10.0, align: .Center, style: row_st }) { mut v =>
+        v.col("box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if checked { symbol(mut v, "ck", "checkmark", 13.0, 10.0, ui.Color.from_rgb(0xffffff, 1.0)) }
+        }
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            put_text(mut v, "l", label, 12.0, ui.FACE_MEDIUM, c_ink(0.94))
+            put_text(mut v, "d", detail, 10.0, ui.FACE_REGULAR, c_muted(0.9))
+        }
+    }
+    v.on_click(move msg)
+}
+
+fn share_dialog(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let dw: f32 = 640.0
+    let dh: f32 = 462.0
+    let parts = overlay_parts(mut v)
+    let layer_st = parts.0
+    let backdrop_st = parts.1
+    let card_st = parts.2
+    v.stack("share_dialog-overlay", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseShare)
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed(1.0), .Fixed((v.vp().h - dh) / 2.0))
+            v.row("middle", ui.Box {}) { mut v =>
+                v.spacer("left", .Fixed((v.vp().w - dw) / 2.0), .Fixed(1.0))
+                v.col("dialog", ui.Box { w: .Fixed(dw), h: .Fixed(dh), gap: 10.0, style: card_st }) { mut v =>
+                    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+                    let body_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+                    let section_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+                    let tiny_st = v.style(ui.Style { font: ui.Font.sized(9.5, ui.FACE_REGULAR), color: .Some(c_tertiary(0.95)) })
+                    v.row("sh", ui.Box { align: .Center }) { mut v =>
+                        v.text("t", tr(lang.clone(), "share.title"), title_st)
+                        v.space()
+                        icon_btn(mut v, "close", "xmark", .CloseShare)
+                    }
+                    v.text("intro", tr(lang.clone(), "share.intro"), body_st)
+                    v.text("maskhead", "MASK WHAT YOU SHARE", section_st)
+                    let group_st = v.style(ui.Style {
+                        radius: 10.0, bg: .Some(c_rgb(0x2a2a2d, 1.0)), border_w: 1.0, border: .Some(c_white(0.06)), pad: ui.Insets.all(3.0)
+                    })
+                    v.col("masks", ui.Box { gap: 1.0, style: group_st }) { mut v =>
+                        check_row(mut v, "masks-a", tr(lang.clone(), "share.agent_names"), tr(lang.clone(), "share.agent_detail"), s.share_agents, .ToggleShareAgents)
+                        check_row(mut v, "masks-p", tr(lang.clone(), "share.project_names"), tr(lang.clone(), "share.project_detail"), s.share_projects, .ToggleShareProjects)
+                        check_row(mut v, "masks-s", tr(lang.clone(), "share.session_titles"), tr(lang.clone(), "share.session_detail"), s.share_sessions, .ToggleShareSessions)
+                        check_row(mut v, "masks-n", tr(lang.clone(), "share.numbers"), tr(lang.clone(), "share.numbers_detail"), s.share_numbers, .ToggleShareNumbers)
+                    }
+                    v.space()
+                    v.row("share-actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        primary_btn(mut v, "copy-summary", "Copy share summary", .CopyShareText)
+                        action_btn(mut v, "copy-report", "Copy Markdown", .CopyReport)
+                        action_btn(mut v, "copy-csv", "Copy CSV", .CopyCsv)
+                        action_btn(mut v, "shot", "Save window PNG", .Screenshot)
+                    }
+                    v.text("status", s.share_status.clone(), body_st)
+                    v.text("footer", tr(lang.clone(), "share.footer"), tiny_st)
+                }
+            }
+        }
+    }
+}
+
+fn custom_dialog(mut v: ui.View<Msg>, s: UiState) {
+    let lang = s.lang.clone()
+    let dw: f32 = 460.0
+    let dh: f32 = 232.0
+    let parts = overlay_parts(mut v)
+    let layer_st = parts.0
+    let backdrop_st = parts.1
+    let card_st = parts.2
+    v.stack("custom_dialog-overlay", ui.Box { w: .Fill, h: .Fill, style: layer_st }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(.CloseCustom)
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.spacer("top", .Fixed(1.0), .Fixed((v.vp().h - dh) / 2.0))
+            v.row("middle", ui.Box {}) { mut v =>
+                v.spacer("left", .Fixed((v.vp().w - dw) / 2.0), .Fixed(1.0))
+                v.col("dialog", ui.Box { w: .Fixed(dw), h: .Fixed(dh), gap: 11.0, style: card_st }) { mut v =>
+                    let title_st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(c_ink(0.98)) })
+                    let body_st = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c_muted(0.92)) })
+                    let label_st = v.style(ui.Style { font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD), color: .Some(c_muted(0.9)) })
+                    let field_st = v.style(ui.Style {
+                        bg: .Some(c_rgb(0x2d2d30, 1.0)), border_w: 1.0, border: .Some(c_rgb(0x424247, 1.0))
+                        radius: 7.0, pad: ui.Insets.xy(9.0, 4.0)
+                        font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c_ink(0.95))
+                        caret_ink: .Some(c_accent(1.0))
+                    })
+                    v.row("ch", ui.Box { align: .Center }) { mut v =>
+                        v.text("t", tr(lang.clone(), "range.custom_dialog"), title_st)
+                        v.space()
+                        icon_btn(mut v, "close", "xmark", .CloseCustom)
+                    }
+                    v.text("note", tr(lang.clone(), "range.note"), body_st)
+                    v.row("fields", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.col("start", ui.Box { gap: 4.0, w: .Fixed(200.0) }) { mut v =>
+                            v.text("l", tr(lang.clone(), "range.error.start"), label_st)
+                            v.field("custom-start", "YYYY-MM-DD", s.custom_start.clone(), ui.FieldSpec {
+                                w: .Fill, h: .Fixed(30.0), style: field_st
+                            }, |move text| .CustomStart(move text))
+                        }
+                        v.col("end", ui.Box { gap: 4.0, w: .Fixed(200.0) }) { mut v =>
+                            v.text("l", tr(lang.clone(), "range.error.end"), label_st)
+                            v.field("custom-end", "YYYY-MM-DD", s.custom_end.clone(), ui.FieldSpec {
+                                w: .Fill, h: .Fixed(30.0), style: field_st
+                            }, |move text| .CustomEnd(move text))
+                        }
+                    }
+                    if s.custom_error.len() > 0 {
+                        v.text("err", s.custom_error.clone(), v.style(ui.Style {
+                            font: ui.Font.sized(10.5, ui.FACE_MEDIUM), color: .Some(c_rgb(AMBER_COLOR, 1.0))
+                        }))
+                    }
+                    v.space()
+                    v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                        v.space()
+                        action_btn(mut v, "cancel", tr(lang.clone(), "action.cancel"), .CloseCustom)
+                        primary_btn(mut v, "apply", tr(lang.clone(), "range.apply"), .ApplyCustom)
+                    }
+                }
+            }
+        }
+    }
+}

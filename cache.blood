@@ -1,0 +1,251 @@
+/// Metadata cache compatible with SessionTree's index shape.
+namespace sessiontree
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WireSignals {
+    pub turns: u32 = 0
+    pub compactions: u32 = 0
+    pub auto_compactions: u32 = 0
+    pub compact_pre_tokens_max: u64 = 0
+    pub compact_duration_ms: u64 = 0
+    pub compact_summary: bool = false
+    pub api_errors: u32 = 0
+    pub rate_limit_events: u32 = 0
+    pub connection_errors: u32 = 0
+    pub interrupted: bool = false
+    pub truncated: bool = false
+    pub cache_miss_turns: u32 = 0
+    pub first_turn_input: u64 = 0
+    pub max_turn_input: u64 = 0
+    pub turn_duration_ms: u64 = 0
+    pub error_kinds: Map<str, u32> = Map.new()
+    pub error_samples: Vec<str> = []
+}
+
+pub fn WireSignals.from_signals(v: SessionSignals) -> WireSignals {
+    let kinds: Map<str, u32> = Map.new()
+    for pair in v.error_kinds {
+        kinds.insert(pair.0.clone(), pair.1)
+    }
+    WireSignals {
+        turns: v.turns
+        compactions: v.compactions
+        auto_compactions: v.auto_compactions
+        compact_pre_tokens_max: v.compact_pre_tokens_max
+        compact_duration_ms: v.compact_duration_ms
+        compact_summary: v.compact_summary
+        api_errors: v.api_errors
+        rate_limit_events: v.rate_limit_events
+        connection_errors: v.connection_errors
+        interrupted: v.interrupted
+        truncated: v.truncated
+        cache_miss_turns: v.cache_miss_turns
+        first_turn_input: v.first_turn_input
+        max_turn_input: v.max_turn_input
+        turn_duration_ms: v.turn_duration_ms
+        error_kinds: kinds
+        error_samples: v.error_samples.clone()
+    }
+}
+
+pub fn WireSignals.to_signals(v: WireSignals) -> SessionSignals {
+    let kinds: Vec<(str, u32)> = Vec.new()
+    for pair in v.error_kinds.entries() {
+        kinds.push((pair.0.clone(), pair.1))
+    }
+    SessionSignals {
+        turns: v.turns
+        compactions: v.compactions
+        auto_compactions: v.auto_compactions
+        compact_pre_tokens_max: v.compact_pre_tokens_max
+        compact_duration_ms: v.compact_duration_ms
+        compact_summary: v.compact_summary
+        api_errors: v.api_errors
+        rate_limit_events: v.rate_limit_events
+        connection_errors: v.connection_errors
+        interrupted: v.interrupted
+        truncated: v.truncated
+        cache_miss_turns: v.cache_miss_turns
+        first_turn_input: v.first_turn_input
+        max_turn_input: v.max_turn_input
+        turn_duration_ms: v.turn_duration_ms
+        error_kinds: kinds
+        error_samples: v.error_samples.clone()
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct WireSession {
+    pub key: str = ""
+    pub tool: str = ""
+    pub project: str = ""
+    pub title: str = ""
+    pub model: str = ""
+    pub messages: u64 = 0
+    pub input: u64 = 0
+    pub output: u64 = 0
+    pub cache_read: u64 = 0
+    pub cache_write: u64 = 0
+    pub cost: f64 = 0.0
+    pub first_ts: i64 = 0
+    pub last_ts: i64 = 0
+    pub file: str = ""
+    pub signals: Option<WireSignals> = .None
+}
+
+pub fn WireSession.from_session(v: Session) -> WireSession {
+    let signals: Option<WireSignals> = match v.signals {
+        .Some(sig) => .Some(WireSignals.from_signals(sig)), .None => .None
+    }
+    WireSession {
+        key: v.key.clone()
+        tool: v.tool.clone()
+        project: v.project.clone()
+        title: v.title.clone()
+        model: v.model.clone()
+        messages: v.messages
+        input: v.input
+        output: v.output
+        cache_read: v.cache_read
+        cache_write: v.cache_write
+        cost: v.cost
+        first_ts: v.first_ts
+        last_ts: v.last_ts
+        file: v.file.clone()
+        signals: signals
+    }
+}
+
+pub fn WireSession.to_session(v: WireSession) -> Session {
+    let signals: Option<SessionSignals> = match v.signals {
+        .Some(sig) => .Some(WireSignals.to_signals(sig)), .None => .None
+    }
+    Session {
+        key: v.key.clone()
+        tool: v.tool.clone()
+        project: v.project.clone()
+        title: v.title.clone()
+        model: v.model.clone()
+        messages: v.messages
+        input: v.input
+        output: v.output
+        cache_read: v.cache_read
+        cache_write: v.cache_write
+        cost: v.cost
+        first_ts: v.first_ts
+        last_ts: v.last_ts
+        file: v.file.clone()
+        signals: signals
+    }
+}
+
+@derive(std.Json)
+pub struct CacheEntry {
+    pub mtime: i64 = 0
+    pub size: u64 = 0
+    pub session: WireSession = WireSession {}
+}
+
+@derive(std.Json)
+pub struct DbCacheEntry {
+    pub mtime: i64 = 0
+    pub size: u64 = 0
+    pub sessions: Vec<WireSession> = []
+}
+
+@derive(std.Json)
+pub struct ScanCache {
+    pub version: u32 = 0
+    pub pricing: u64 = 0
+    pub files: Map<str, CacheEntry> = Map.new()
+    pub opencode: Option<DbCacheEntry> = .None
+    pub cursor: Option<DbCacheEntry> = .None
+    pub copilot: Option<DbCacheEntry> = .None
+    pub zcode: Option<DbCacheEntry> = .None
+    pub mimo: Option<DbCacheEntry> = .None
+}
+
+pub fn load_scan_cache() -> ScanCache needs { std.sys.Fs, std.sys.Env } {
+    let path = blood_cache_path()
+    match path {
+        .Some(p) => {
+            let text = read_text_opt(p)
+            if text.len() > 0 {
+                match try { std.json.decode<ScanCache>(text)? } catch { std.json.Bad { .. } => ScanCache {} } {
+                    cache => if cache.version == 6 { return cache }
+                }
+            }
+        }
+        .None => {}
+    }
+    // Fall back to the Rust app's cache as a warm start when its entries are valid.
+    match legacy_cache_path() {
+        .Some(p) => {
+            let text = read_text_opt(p)
+            if text.len() > 0 {
+                match try { std.json.decode<ScanCache>(text)? } catch { std.json.Bad { .. } => ScanCache {} } {
+                    cache => return ScanCache {
+                        version: 6
+                        pricing: 0
+                        files: cache.files
+                        opencode: cache.opencode
+                        cursor: cache.cursor
+                        copilot: cache.copilot
+                        zcode: cache.zcode
+                        mimo: cache.mimo
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    ScanCache { version: 6 }
+}
+
+pub fn save_scan_cache(cache: ScanCache) needs { std.sys.Fs, std.sys.Env } {
+    let path = match blood_cache_path() { .Some(p) => p, .None => return }
+    try { std.sys.Fs.make_dir_all(parent_dir(path.clone()))? } catch { std.sys.IoError { .. } => () }
+    let clean = cache
+    clean.version = 6
+    let text = std.json.encode(clean)
+    let _ = try { std.sys.write_text(path, text)? } catch { std.sys.IoError { .. } => () }
+}
+
+pub fn blood_cache_path() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var("SESSIONTREE_CACHE") {
+        .Some(p) => if p.len() > 0 { return .Some(p) } else { {} }
+        .None => {}
+    }
+    match app_dir() {
+        .Some(dir) => .Some("$dir/session-index-blood.json"), .None => .None
+    }
+}
+
+pub fn legacy_cache_path() -> Option<str> needs { std.sys.Env } {
+    match app_dir() {
+        .Some(dir) => .Some("$dir/session-index.json"), .None => .None
+    }
+}
+
+pub fn file_meta(path: str) -> Option<(i64, u64)> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    let mtime = st.modified.ns / 1000000i64
+    .Some((mtime, st.len))
+}
+
+pub fn cached_file(cache: ScanCache, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let meta = match file_meta(path.clone()) { .Some(m) => m, .None => return .None }
+    match cache.files.get_cloned(path) {
+        .Some(entry) => if entry.mtime == meta.0 && entry.size == meta.1 { .Some(entry.session.to_session()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn store_file(mut cache: ScanCache, path: str, session: Session) needs { std.sys.Fs } {
+    match file_meta(path.clone()) {
+        .Some(meta) => cache.files.insert(path.clone(), CacheEntry { mtime: meta.0, size: meta.1, session: WireSession.from_session(session) })
+        .None => {}
+    }
+}

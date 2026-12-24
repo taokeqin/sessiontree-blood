@@ -1,0 +1,2596 @@
+/// Static session history from the agents' own logs and databases.
+namespace sessiontree
+
+
+const CACHE_MISS_TURN_INPUT: u64 = 20000
+
+pub struct ScanResult {
+    pub snapshot: Snapshot = Snapshot {}
+    pub pricing_source: str = ""
+}
+
+pub fn scan() -> ScanResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks } {
+    let started = std.sys.Clock.now()
+    let pricing = load_pricing()
+    let cache = load_scan_cache()
+    let sessions: Vec<Session> = Vec.new()
+    let errors: Vec<str> = Vec.new()
+    scan_claude(pricing, mut cache, mut sessions, mut errors)
+    scan_codex(pricing, mut cache, mut sessions, mut errors)
+    scan_pi(pricing, mut cache, mut sessions, mut errors)
+    scan_dsh(pricing, mut cache, mut sessions, mut errors)
+    scan_zcode(pricing, mut cache, mut sessions, mut errors)
+    scan_antigravity(pricing, mut cache, mut sessions, mut errors)
+    scan_kiro(pricing, mut cache, mut sessions, mut errors)
+    scan_sqlite_sources(pricing, mut cache, mut sessions, mut errors)
+    save_scan_cache(cache)
+    let deduped = dedupe_sessions(sessions)
+    let elapsed_ns = std.sys.Clock.now() - started
+    let scanned_ms = elapsed_ns / 1000000u64
+    ScanResult {
+        snapshot: build_tree(deduped, errors, scanned_ms)
+        pricing_source: pricing.source
+    }
+}
+
+pub fn scan_report(snapshot: Snapshot) -> str {
+    let root = snapshot.root
+    let out: str = ""
+    out.push("SessionTree scan\n")
+    out.push("sessions: ${count(root.sessions)}\n")
+    out.push("messages: ${count(root.messages)}\n")
+    out.push("tokens: ${compact(root.tokens())}\n")
+    out.push("cost: ${cost_text(root)}\n")
+    for agent in root.children {
+        out.push("  ${agent.name}: ${count(agent.sessions)} sessions, ${compact(agent.tokens())} tokens, ${cost_text(agent)}\n")
+        for project in agent.children {
+            out.push("    ${project.name}: ${count(project.sessions)} sessions\n")
+        }
+    }
+    if snapshot.errors.len() > 0 {
+        out.push("\nerrors (${snapshot.errors.len()}):\n")
+        for e in snapshot.errors { out.push("  $e\n") }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem helpers
+
+pub fn env_path(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => if value.len() > 0 { .Some(value) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn read_text_opt(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is std.sys.FileKind.Dir
+}
+
+pub fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn push_err(mut errors: Vec<str>, message: str) {
+    if errors.len() < 24 { errors.push(message.clone()) }
+}
+
+pub fn basename_simple(path: str) -> str {
+    let trimmed = path.clone()
+    if trimmed.len() > 0 && trimmed.ends_with("/") {
+        trimmed = (trimmed.strip_suffix("/") ?? trimmed).clone()
+    }
+    let pos = trimmed.rfind("/") ?? trimmed.len()
+    if pos < trimmed.len() { trimmed[pos + 1..trimmed.len()].clone() } else { trimmed }
+}
+
+pub fn parent_dir(path: str) -> str {
+    let trimmed = path.clone()
+    let pos = trimmed.rfind("/") ?? 0
+    if pos == 0 { return "/" }
+    trimmed[0..pos].clone()
+}
+
+pub fn file_stem(path: str) -> str {
+    let name = basename_simple(path)
+    let pos = name.rfind(".") ?? name.len()
+    if pos > 0 && pos < name.len() { name[0..pos].clone() } else { name }
+}
+
+pub fn file_ext(path: str) -> str {
+    let name = basename_simple(path)
+    let pos = name.rfind(".") ?? name.len()
+    if pos < name.len() { name[pos + 1..name.len()].clone() } else { "" }
+}
+
+pub fn list_entries(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new() }
+}
+
+pub fn collect_files(root: str, ends_with_ext: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    if !is_dir(root.clone()) { return files }
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        for entry in list_entries(dir) {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                stack.push(path)
+            } else if ends_with_ext.len() == 0 || entry.name.ends_with(ends_with_ext) {
+                files.push(path)
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+pub fn text_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\n' {
+            let line = text[start..i].clone()
+            if line.len() > 0 && line.ends_with("\r") {
+                out.push((line.strip_suffix("\r") ?? line).clone())
+            } else {
+                out.push(line)
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < n {
+        out.push(text[start..n].clone())
+    }
+    out
+}
+
+pub fn parse_json_line(line: str) -> Option<std.json.Value> {
+    let trimmed = line.trim()
+    if trimmed.len() == 0 { return .None }
+    try { .Some(std.json.Value.parse(trimmed)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn parse_json_text(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn rfc3339_millis(text: str) -> i64 {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return 0 }
+    let ts = try { std.time.parse_rfc3339(trimmed)? } catch { std.Malformed { .. } => return 0 }
+    ts.ns / 1000000i64
+}
+
+pub fn num_or_zero(v: std.json.Value, key: str) -> i64 {
+    ji64(v, key) ?? 0
+}
+
+pub fn earlier_ts(current: i64, candidate: i64) -> i64 {
+    if candidate <= 0 { current }
+    else if current <= 0 { candidate }
+    else { std.num.min<i64>(current, candidate) }
+}
+
+// ---------------------------------------------------------------------------
+// Claude Code
+
+fn claude_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_CLAUDE_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() {
+            .Some(home) => .Some("$home/.claude/projects")
+            .None => .None
+        }
+    }
+}
+
+fn claude_error_sample(value: std.json.Value) -> Option<str> {
+    match jget(value, "error") {
+        .Some(error) => match error.as_str() {
+            .Some(s) => .Some(s)
+            .None => match jstr(error, "formatted") {
+                .Some(s) => .Some(s)
+                .None => jstr(error, "message")
+            }
+        }
+        .None => .None
+    }
+}
+
+fn record_signal_error(mut signals: SessionSignals, kind: str, sample: Option<str>) {
+    signals.record_error_kind(kind, 1)
+    match sample {
+        .Some(s) => signals.push_error_sample(s)
+        .None => {}
+    }
+}
+
+pub fn scan_claude(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let root = match claude_root() { .Some(r) => r, .None => return }
+    for path in collect_files(root, ".jsonl", mut errors) {
+        if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+        match parse_claude_file(pricing, path.clone()) {
+            .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+            .None => {}
+        }
+    }
+}
+
+fn parse_claude_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path)
+    if text.len() == 0 { return .None }
+    let stem = file_stem(path)
+    let session_id = stem.clone()
+    let project: str = ""
+    let title: str = ""
+    let model: str = ""
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let cost: f64 = 0.0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+    let signals = SessionSignals {}
+    let fallback_ts = 0
+
+    for line in text_lines(text) {
+        let line2 = line.clone()
+        let value = match parse_json_line(line2) { .Some(v) => v, .None => continue }
+        let kind = jstr(value, "type") ?? ""
+
+        match jget(value, "compactMetadata") {
+            .Some(compact) => {
+                signals.compactions += 1
+                if (jstr(compact, "trigger") ?? "") == "auto" { signals.auto_compactions += 1 }
+                let pre = ji64(compact, "preTokens") ?? 0
+                if pre > 0 { signals.compact_pre_tokens_max = std.num.max<u64>(signals.compact_pre_tokens_max, pre.to_u64()) }
+                let dur = ji64(compact, "durationMs") ?? 0
+                if dur > 0 { signals.compact_duration_ms += dur.to_u64() }
+            }
+            .None => {}
+        }
+        if jbool_or(value, "isCompactSummary", false) { signals.compact_summary = true }
+        if jbool_or(value, "truncatedAfterOutput", false) { signals.truncated = true }
+        if (jstr(value, "subtype") ?? "") == "turn_duration" {
+            let dur = ji64(value, "durationMs") ?? 0
+            if dur > 0 { signals.turn_duration_ms += dur.to_u64() }
+        }
+        let rate_limited = jhas(value, "quotaLimits")
+            || match jpath2(value, "apiErrorParams", "rate_limit_info") { .Some(_) => true, .None => false }
+            || (ji64(value, "apiErrorStatus") ?? 0) == 429
+        let system_error = (jstr(value, "level") ?? "") == "error" && jhas(value, "error")
+        let connection_error = false
+        if system_error {
+            match jget(value, "error") {
+                .Some(error) => {
+                    let text_err = std.text.ascii_lower_str(jtext_error_value(error))
+                    connection_error = text_err.contains("connection") || text_err.contains("econn")
+                        || text_err.contains("network") || text_err.contains("socket")
+                }
+                .None => {}
+            }
+        }
+        let slept = (jstr(value, "apiError") ?? "") == "computer_slept"
+        let api_error = jbool_or(value, "isApiErrorMessage", false)
+            || jhas(value, "error")
+            || jhas(value, "apiErrorStatus")
+            || jhas(value, "apiError")
+        if rate_limited {
+            signals.rate_limit_events += 1
+            record_signal_error(mut signals, "rate_limit", .None)
+        } else if connection_error {
+            signals.connection_errors += 1
+            record_signal_error(mut signals, "connection", claude_error_sample(value))
+        } else if system_error {
+            signals.api_errors += 1
+            record_signal_error(mut signals, "system", claude_error_sample(value))
+        } else if slept {
+            signals.interrupted = true
+            signals.record_error_kind("computer_slept", 1)
+            signals.push_error_sample("computer_slept")
+        } else if api_error {
+            signals.api_errors += 1
+            let kind_name: str = "api_error"
+            let sample: Option<str> = .None
+            match jstr(value, "apiError") {
+                .Some(a) => { kind_name = a.clone(); sample = .Some(a) }
+                .None => match jstr(value, "error") {
+                    .Some(e) => { kind_name = e.clone(); sample = .Some(e) }
+                    .None => match ji64(value, "apiErrorStatus") {
+                        .Some(status) => { kind_name = "http_$status"; sample = .Some("HTTP $status") }
+                        .None => {}
+                    }
+                }
+            }
+            record_signal_error(mut signals, kind_name, sample)
+        }
+
+        if kind != "user" && kind != "assistant" { continue }
+        match jstr(value, "sessionId") {
+            .Some(id) => session_id = id
+            .None => {}
+        }
+        match jstr(value, "cwd") {
+            .Some(cwd) => if cwd.len() > 0 { project = cwd }
+            .None => {}
+        }
+        let ts_text = jstr(value, "timestamp") ?? ""
+        let ts = if ts_text.len() > 0 { rfc3339_millis(ts_text) } else { fallback_ts }
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        messages += 1
+        if kind == "user" {
+            let compact_summary = jbool_or(value, "isCompactSummary", false)
+            if title.len() == 0 && !compact_summary {
+                let content = message_text(value)
+                if content.len() > 0 { title = first_chars(content, 160) }
+            }
+            continue
+        }
+        match jget(value, "message") {
+            .Some(message) => {
+                match jstr(message, "model") {
+                    .Some(found) => if found != "<synthetic>" { model = found }
+                    .None => {}
+                }
+                match jget(message, "usage") {
+                    .Some(usage) => {
+                        let turn_input = ju64(usage, "input_tokens")
+                        let turn_output = ju64(usage, "output_tokens")
+                        let turn_read = ju64(usage, "cache_read_input_tokens")
+                        let turn_write = ju64(usage, "cache_creation_input_tokens")
+                        input += turn_input
+                        output += turn_output
+                        cache_read += turn_read
+                        cache_write += turn_write
+                        signals.turns += 1
+                        if signals.turns == 1 { signals.first_turn_input = turn_input }
+                        signals.max_turn_input = std.num.max<u64>(signals.max_turn_input, turn_input)
+                        if signals.turns > 1 && turn_read == 0 && turn_input >= CACHE_MISS_TURN_INPUT {
+                            signals.cache_miss_turns += 1
+                        }
+                        let price = pricing.price_for("anthropic", model)
+                        match price {
+                            .Some(p) => cost += p.cost(turn_input, turn_output, turn_read, turn_write)
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if messages == 0 { return .None }
+    if project.len() == 0 { project = decode_project(path) }
+    if title.len() == 0 { title = stem }
+    .Some(Session {
+        key: "claude:$session_id"
+        tool: "Claude Code"
+        project
+        title: title.clone()
+        model
+        messages
+        input
+        output
+        cache_read
+        cache_write
+        cost
+        first_ts: if first_ts == 0 { fallback_ts } else { first_ts }
+        last_ts: if last_ts == 0 { fallback_ts } else { last_ts }
+        file: path.clone()
+        signals: .Some(signals)
+    })
+}
+
+fn jtext_error_value(value: std.json.Value) -> str {
+    match value.as_str() {
+        .Some(s) => s
+        .None => jstr_or(value, "message", "error")
+    }
+}
+
+fn message_text(value: std.json.Value) -> str {
+    match jpath2(value, "message", "content") {
+        .Some(content) => jtext_content(content)
+        .None => ""
+    }
+}
+
+fn decode_project(path: str) -> str {
+    let parent = parent_dir(path)
+    let folder = basename_simple(parent)
+    let name = folder.clone()
+    if name.len() == 0 { return "" }
+    let cleaned = (name.strip_prefix("-") ?? name).clone()
+    let decoded = cleaned.replace("-", "/")
+    if decoded.len() == 0 { "" } else { "/$decoded" }
+}
+
+// ---------------------------------------------------------------------------
+// Codex
+
+fn codex_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_CODEX_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() {
+            .Some(home) => .Some("$home/.codex/sessions")
+            .None => .None
+        }
+    }
+}
+
+pub fn scan_codex(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let root = match codex_root() { .Some(r) => r, .None => return }
+    for path in collect_files(root, ".jsonl", mut errors) {
+        if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+        match parse_codex_file(pricing, path.clone()) {
+            .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+            .None => {}
+        }
+    }
+}
+
+fn record_codex_error(mut signals: SessionSignals, error: std.json.Value) {
+    let message = jstr_or(error, "message", "")
+    let sample: Option<str> = if message.len() > 0 { .Some(message.clone()) } else { .None }
+    let tag = codex_error_tag(error)
+    let text = std.text.ascii_lower_str("$tag $message")
+    if text.contains("rate_limit") || text.contains("usage_limit") || text.contains("spend_limit") || text.contains("budget_exceeded") || text.contains("budget_limited") {
+        signals.rate_limit_events += 1
+        record_signal_error(mut signals, "rate_limit", sample)
+    } else if text.contains("unauthorized") || text.contains("forbidden") || text.contains("incorrect api key") || text.contains("invalid api key") || text.contains("401") || text.contains("403") {
+        signals.api_errors += 1
+        let kind = if text.contains("forbidden") || text.contains("403") { "forbidden" } else { "unauthorized" }
+        record_signal_error(mut signals, kind, sample)
+    } else if text.contains("connection") || text.contains("stream_disconnect") || text.contains("stream disconnected")
+        || text.contains("error sending request") || text.contains("timeout") || text.contains("timed out")
+        || text.contains("server_overloaded") || text.contains("internal_server_error") || text.contains("flex_unavailable")
+        || text.contains("http_5") || text.contains("http_4") || text.contains(" 404 ") || text.contains(" 500 ") || text.contains(" 502 ")
+        || text.contains(" 503 ") || text.contains(" 504 ") {
+        signals.connection_errors += 1
+        record_signal_error(mut signals, "connection", sample)
+    } else if text.contains("context_window") {
+        record_signal_error(mut signals, "context_window", sample)
+    } else {
+        signals.api_errors += 1
+        record_signal_error(mut signals, "api_error", sample)
+    }
+}
+
+fn codex_error_tag(error: std.json.Value) -> str {
+    match jget(error, "codex_error_info") {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+fn codex_boilerplate(text: str) -> bool {
+    let t = text.trim()
+    t.starts_with("# AGENTS.md") || t.starts_with("<environment_context>") || t.contains("<INSTRUCTIONS>")
+}
+
+fn parse_codex_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path)
+    if text.len() == 0 { return .None }
+    let stem = file_stem(path)
+    let id = stem.clone()
+    let project: str = ""
+    let title: str = ""
+    let model: str = ""
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let cost: f64 = 0.0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+    let signals = SessionSignals {}
+    let user_turns: u32 = 0
+    let token_events: u32 = 0
+    let last_turn_input: u64 = 0
+
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let ts_text = jstr(value, "timestamp") ?? ""
+        let ts = if ts_text.len() > 0 { rfc3339_millis(ts_text) } else { 0 }
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        let payload = match jget(value, "payload") { .Some(p) => p, .None => std.json.Value.Null }
+        let kind = jstr(value, "type") ?? ""
+        if kind == "session_meta" {
+            match jstr(payload, "id") { .Some(found) => id = found.clone(), .None => {} }
+            match jstr(payload, "cwd") { .Some(cwd) => if cwd.len() > 0 { project = cwd }, .None => {} }
+        } else if kind == "turn_context" {
+            match jstr(payload, "model") { .Some(found) => model = found, .None => {} }
+            match jstr(payload, "cwd") { .Some(cwd) => if cwd.len() > 0 { project = cwd }, .None => {} }
+        } else if kind == "response_item" {
+            if (jstr(payload, "type") ?? "") == "message" {
+                let role = jstr_or(payload, "role", "user")
+                let content = match jget(payload, "content") { .Some(c) => jtext_content(c), .None => "" }
+                if content.trim().len() == 0 { continue }
+                if role == "user" || role == "assistant" { messages += 1 }
+                if role == "user" && title.len() == 0 && !codex_boilerplate(content) {
+                    title = first_chars(content.trim(), 160).clone()
+                }
+            }
+        } else if kind == "event_msg" {
+            let ptype = jstr(payload, "type") ?? ""
+            if ptype == "user_message" {
+                if title.len() == 0 {
+                    match jstr(payload, "message") {
+                        .Some(t) => if t.trim().len() > 0 { title = first_chars(t.trim(), 160).clone() }
+                        .None => {}
+                    }
+                }
+            } else if ptype == "token_count" {
+                let usage = jpath2(payload, "info", "last_token_usage") ?? std.json.Value.Null
+                let turn_input = ju64(usage, "input_tokens")
+                let turn_output = ju64(usage, "output_tokens") + ju64(usage, "reasoning_output_tokens")
+                let turn_read = ju64(usage, "cached_input_tokens")
+                let turn_write = ju64(usage, "cache_write_input_tokens")
+                input += turn_input
+                output += turn_output
+                cache_read += turn_read
+                cache_write += turn_write
+                cost += estimate(pricing, "openai", model, turn_input, turn_output, turn_read, turn_write)
+                if token_events == 0 {
+                    signals.first_turn_input = turn_input
+                } else if turn_read == 0 && turn_input >= CACHE_MISS_TURN_INPUT {
+                    signals.cache_miss_turns += 1
+                }
+                signals.max_turn_input = std.num.max<u64>(signals.max_turn_input, turn_input)
+                token_events += 1
+                last_turn_input = turn_input
+            } else if ptype == "task_started" || ptype == "turn_started" {
+                user_turns += 1
+            } else if ptype == "task_complete" || ptype == "turn_complete" {
+                let dur = ji64(payload, "duration_ms") ?? 0
+                if dur > 0 { signals.turn_duration_ms += dur.to_u64() }
+                match jget(payload, "error") {
+                    .Some(error) => record_codex_error(mut signals, error)
+                    .None => {}
+                }
+            } else if ptype == "context_compacted" {
+                signals.compactions += 1
+                signals.compact_summary = true
+                signals.compact_pre_tokens_max = std.num.max<u64>(signals.compact_pre_tokens_max, last_turn_input)
+            } else if ptype == "error" || ptype == "stream_error" {
+                record_codex_error(mut signals, payload)
+            } else if ptype == "turn_aborted" {
+                let reason = jstr_or(payload, "reason", "")
+                if reason == "interrupted" { signals.interrupted = true }
+                match jget(payload, "error") {
+                    .Some(error) => record_codex_error(mut signals, error)
+                    .None => if reason == "budget_limited" {
+                        signals.rate_limit_events += 1
+                        record_signal_error(mut signals, "rate_limit", .None)
+                    }
+                }
+            }
+        }
+    }
+    signals.turns = if token_events > 0 { token_events } else { user_turns }
+    if messages == 0 && input == 0 && output == 0 { return .None }
+    if title.len() == 0 { title = id.clone() }
+    .Some(Session {
+        key: "codex:$id"
+        tool: "Codex"
+        project
+        title: title.clone()
+        model
+        messages
+        input
+        output
+        cache_read
+        cache_write
+        cost
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .Some(signals)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pi
+
+fn pi_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_PI_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() {
+            .Some(home) => .Some("$home/.pi/agent/sessions"), .None => .None }
+    }
+}
+
+pub fn scan_pi(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let root = match pi_root() { .Some(r) => r, .None => return }
+    for path in collect_files(root, ".jsonl", mut errors) {
+        if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+        match parse_pi_file(pricing, path.clone()) {
+            .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+            .None => {}
+        }
+    }
+}
+
+fn pi_timestamp(value: std.json.Value) -> i64 {
+    match jget(value, "timestamp") {
+        .Some(ts) => match jnum_i64(ts) {
+            .Some(n) => n
+            .None => match ts.as_str() {
+                .Some(text) => rfc3339_millis(text)
+                .None => 0
+            }
+        }
+        .None => 0
+    }
+}
+
+fn pi_title(text: str) -> str {
+    let title = text.trim()
+    let pos = title.rfind("</skill>") ?? 0
+    if title.contains("</skill>") {
+        title = title[pos + 8..title.len()].trim()
+    }
+    for line in text_lines(title.clone()) {
+        if line.trim().len() > 0 { return first_chars(line.trim(), 160) }
+    }
+    first_chars(title, 160)
+}
+
+pub fn jnum_f64(v: std.json.Value) -> f64 {
+    match v.as_f64() {
+        .Some(f) => f
+        .None => match v.as_str() {
+            .Some(s) => std.num.parse_f64(s) ?? 0.0
+            .None => 0.0
+        }
+    }
+}
+
+fn pi_usage(value: std.json.Value) -> (u64, u64, u64, u64, f64) {
+    let usage = match jpath2(value, "message", "usage") { .Some(u) => u, .None => return (0, 0, 0, 0, 0.0) }
+    let input = num_pos(usage, "input")
+    let output = num_pos(usage, "output") + num_pos(usage, "reasoning")
+    let cache_read = num_pos(usage, "cacheRead")
+    let cache_write = num_pos(usage, "cacheWrite")
+    let cost = match jget(usage, "cost") {
+        .Some(c) => match c.as_f64() {
+            .Some(total) => total
+            .None => jf64_or(c, "total", 0.0)
+        }
+        .None => 0.0
+    }
+    (input, output, cache_read, cache_write, cost)
+}
+
+fn num_pos(v: std.json.Value, key: str) -> u64 {
+    let n = ji64(v, key) ?? 0
+    if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+fn parse_pi_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path)
+    if text.len() == 0 { return .None }
+    let stem = file_stem(path)
+    let id = stem.clone()
+    let project: str = ""
+    let title: str = ""
+    let provider: str = "pi"
+    let model: str = ""
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let cost: f64 = 0.0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let kind = jstr(value, "type") ?? ""
+        if kind == "session" {
+            match jstr(value, "id") { .Some(found) => id = found.clone(), .None => {} }
+            match jstr(value, "cwd") { .Some(cwd) => project = cwd, .None => {} }
+            let ts = pi_timestamp(value)
+            if ts > 0 {
+                first_ts = earlier_ts(first_ts, ts)
+                last_ts = std.num.max<i64>(last_ts, ts)
+            }
+        } else if kind == "model_change" {
+            match jstr(value, "provider") { .Some(found) => provider = found, .None => {} }
+            match jstr(value, "modelId") { .Some(found) => model = found, .None => {} }
+        } else if kind == "message" {
+            let role = match jpath2(value, "message", "role") {
+                .Some(r) => r.as_str() ?? ""
+                .None => ""
+            }
+            if role != "user" && role != "assistant" { continue }
+            let ts = pi_timestamp(value)
+            if ts > 0 {
+                first_ts = earlier_ts(first_ts, ts)
+                last_ts = std.num.max<i64>(last_ts, ts)
+            }
+            messages += 1
+            if role == "user" && title.len() == 0 {
+                match jpath2(value, "message", "content") {
+                    .Some(content) => title = pi_title(jtext_content(content)).clone()
+                    .None => {}
+                }
+            }
+            if role == "assistant" {
+                match jpath2(value, "message", "provider") {
+                    .Some(found) => match found.as_str() { .Some(s) => provider = s, .None => {} }
+                    .None => {}
+                }
+                match jpath2(value, "message", "model") {
+                    .Some(found) => match found.as_str() { .Some(s) => model = s, .None => {} }
+                    .None => {}
+                }
+                let (turn_input, turn_output, turn_read, turn_write, turn_cost) = pi_usage(value)
+                input += turn_input
+                output += turn_output
+                cache_read += turn_read
+                cache_write += turn_write
+                cost += turn_cost
+            }
+        }
+    }
+    if messages == 0 { return .None }
+    if cost == 0.0 && (input > 0 || output > 0) {
+        cost = estimate(pricing, provider, model, input, output, cache_read, cache_write)
+    }
+    if title.len() == 0 { title = id.clone() }
+    .Some(Session {
+        key: "pi:$id"
+        tool: "Pi"
+        project
+        title: title.clone()
+        model
+        messages
+        input
+        output
+        cache_read
+        cache_write
+        cost
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek Harness
+
+fn dsh_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_DSH_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match env_path("DSH_HOME") {
+            .Some(home) => .Some("$home/sessions")
+            .None => match home_dir() {
+            .Some(home) => .Some("$home/.dsh/sessions"), .None => .None }
+        }
+    }
+}
+
+fn dsh_version(path: str) -> Option<u32> {
+    let name = basename_simple(path)
+    let rest = (name.strip_prefix("session") ?? "").clone()
+    if rest.len() == 0 { return .None }
+    let rest2 = (rest.strip_suffix(".jsonl.zstd") ?? "").clone()
+    if rest2.len() == rest.len() || !rest.ends_with(".jsonl.zstd") { return .None }
+    if rest2.len() == 0 { return .Some(0) }
+    let v = (rest2.strip_prefix(".v") ?? "").clone()
+    if v.len() == 0 || v.len() == rest2.len() { return .None }
+    let n = try { v.parse_u64()? } catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n.to_u32())
+}
+
+fn dsh_files(root: str, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let best: Vec<(str, u32, str)> = Vec.new()
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        for entry in list_entries(dir) {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                stack.push(path)
+            } else {
+                match dsh_version(path.clone()) {
+                    .Some(version) => {
+                        let replaced: bool = false
+                        let newer: bool = false
+                        for i in 0..best.len() {
+                            if best[i].0 == dir {
+                                replaced = true
+                                if version > best[i].1 { newer = true }
+                            }
+                        }
+                        if replaced && newer {
+                            for i in 0..best.len() {
+                                if best[i].0 == dir { best[i] = (dir.clone(), version, path.clone()) }
+                            }
+                        } else if !replaced {
+                            best.push((dir.clone(), version, path))
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for item in best { out.push(item.2.clone()) }
+    out.sort()
+    out
+}
+
+fn dsh_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    if file_ext(path) != "zstd" { return data }
+    try { std.compress.zstd.decompress(data.view_of(), 536870912u64)? } catch { _ => Vec.new() }
+}
+
+pub fn scan_dsh(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let root = match dsh_root() { .Some(r) => r, .None => return }
+    if !is_dir(root) { return }
+    for path in dsh_files(root, mut errors) {
+        if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+        let bytes = dsh_bytes(path.clone())
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        match parse_dsh_text(pricing, path.clone(), text) {
+            .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+            .None => {}
+        }
+    }
+}
+
+fn dsh_title(text: str) -> str {
+    for line in text_lines(text) {
+        if line.trim().len() > 0 { return first_chars(line.trim(), 160) }
+    }
+    ""
+}
+
+fn parse_dsh_text(pricing: Pricing, path: str, text: str) -> Option<Session> {
+    let parent = basename_simple(parent_dir(path))
+    let id = parent.clone()
+    let project: str = ""
+    let title: str = ""
+    let provider: str = "deepseek"
+    let model: str = ""
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+
+    for line in text_lines(text) {
+        if line.len() == 0 { continue }
+        let wanted = line.contains("\"type\":\"session\"")
+            || line.contains("\"type\":\"user/message\"")
+            || line.contains("\"type\":\"assistant/message\"")
+            || line.contains("\"type\":\"session/title\"")
+            || line.contains("\"type\":\"turn/end\"")
+        if !wanted { continue }
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let ts = ji64(value, "time") ?? 0
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        let kind = jstr(value, "type") ?? ""
+        if kind == "session" {
+            match jstr(value, "id") { .Some(found) => id = found.clone(), .None => {} }
+            match jstr(value, "cwd") { .Some(cwd) => project = cwd, .None => {} }
+            let created = ji64(value, "createdAt") ?? 0
+            if created > 0 {
+                first_ts = earlier_ts(first_ts, created)
+                last_ts = std.num.max<i64>(last_ts, created)
+            }
+        } else if kind == "session/title" {
+            match jpath2(value, "data", "title") {
+                .Some(t) => match t.as_str() { .Some(s) => title = s.clone(), .None => {} }
+                .None => {}
+            }
+        } else if kind == "user/message" {
+            messages += 1
+            if title.len() == 0 {
+                match jpath2(value, "data", "content") {
+                    .Some(content) => title = dsh_title(jtext_any(content)).clone()
+                    .None => {}
+                }
+            }
+        } else if kind == "assistant/message" {
+            messages += 1
+            match jpath2(value, "data", "message") {
+                .Some(message) => match jget(message, "source") {
+                    .Some(source) => {
+                        match jstr(source, "provider") { .Some(found) => provider = found, .None => {} }
+                        match jstr(source, "model") { .Some(found) => model = found, .None => {} }
+                    }
+                    .None => {}
+                }
+                .None => {}
+            }
+            match jpath2(value, "data", "usage") {
+                .Some(usage) => {
+                    input += ju64(usage, "inputTokens")
+                    output += ju64(usage, "outputTokens")
+                    cache_read += ju64(usage, "cacheReadTokens")
+                }
+                .None => {}
+            }
+        }
+    }
+    if messages == 0 { return .None }
+    let cost = estimate(pricing, provider, model, input, output, cache_read, 0)
+    if title.len() == 0 { title = id.clone() }
+    .Some(Session {
+        key: "dsh:$id"
+        tool: "DeepSeek"
+        project
+        title: title.clone()
+        model
+        messages
+        input
+        output
+        cache_read
+        cache_write: 0
+        cost
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ZCode files
+
+fn zcode_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_ZCODE_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() { .Some(home) => .Some("$home/.zcode/projects"), .None => .None }
+    }
+}
+
+fn zcode_legacy_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_ZCODE_LEGACY_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() { .Some(home) => .Some("$home/.zcode/v2/sessions"), .None => .None }
+    }
+}
+
+fn zcode_db_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match env_path("SESSIONTREE_ZCODE_DB") {
+        .Some(p) => if exists_checked(p.clone()) { .Some(p) } else { .None }
+        .None => match home_dir() {
+            .Some(home) => {
+                let p = "$home/.zcode/cli/db/db.sqlite"
+                if exists_checked(p.clone()) { .Some(p) } else { .None }
+            }
+            .None => .None
+        }
+    }
+}
+
+fn exists_checked(path: str) -> bool needs { std.sys.Fs } {
+    exists(path)
+}
+
+fn collect_jsonl_excluding(root: str, excluded_suffixes: Vec<str>, mut errors: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    if !is_dir(root.clone()) { return files }
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        for entry in list_entries(dir) {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                stack.push(path)
+            } else {
+                let name = basename_simple(path.clone())
+                if name.ends_with(".jsonl") {
+                    let skip: bool = false
+                    for suffix in excluded_suffixes {
+                        if name.ends_with(suffix) { skip = true }
+                    }
+                    if !skip { files.push(path) }
+                }
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+fn decode_project_slug(name: str) -> str {
+    if name.len() == 0 { return "" }
+    let out = name.replace("-", "/")
+    if !out.starts_with("/") {
+        let prefixed: str = "/"
+        prefixed.push(out.clone())
+        prefixed
+    } else { out }
+}
+
+fn timestamp_millis_value(value: std.json.Value) -> i64 {
+    let n: i64 = match jnum_i64(value.clone()) {
+        .Some(n) => n
+        .None => match value.as_str() {
+            .Some(s) => s.parse_i64() ?? 0
+            .None => 0
+        }
+    }
+    if n > 0 && n < 100000000000 {
+        n * 1000
+    } else if n > 0 {
+        n
+    } else {
+        match value.as_str() {
+            .Some(s) => rfc3339_millis(s)
+            .None => 0
+        }
+    }
+}
+
+fn model_from_value(value: std.json.Value) -> str {
+    match value.as_str() {
+        .Some(s) => s
+        .None => {
+            match jstr(value, "id") {
+                .Some(s) => s
+                .None => match jstr(value, "modelID") {
+                    .Some(s) => s
+                    .None => match jstr(value, "model") {
+                        .Some(s) => s
+                        .None => jstr(value, "name") ?? ""
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn token_pos(usage: std.json.Value, key: str) -> u64 {
+    let n = ji64(usage, key) ?? 0
+    if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+fn usage_tokens(usage: std.json.Value) -> (u64, u64, u64, u64, f64) {
+    let input = token_pos(usage, "input_tokens") + token_pos(usage, "inputTokens")
+        + token_pos(usage, "prompt_tokens") + token_pos(usage, "input")
+    let output = token_pos(usage, "output_tokens") + token_pos(usage, "outputTokens")
+        + token_pos(usage, "completion_tokens") + token_pos(usage, "output")
+    let cache_read = token_pos(usage, "cache_read_input_tokens") + token_pos(usage, "cacheReadTokens")
+        + token_pos(usage, "cached_tokens") + token_pos(usage, "cache_read")
+    let cache_write = token_pos(usage, "cache_creation_input_tokens")
+        + token_pos(usage, "cacheWriteTokens") + token_pos(usage, "cache_write")
+    let cost: f64 = match jget(usage, "cost") {
+        .Some(c) => match c.as_f64() {
+            .Some(v) => v
+            .None => jf64_or(c, "total", 0.0)
+        }
+        .None => jf64_or(usage, "total_cost", 0.0)
+    }
+    (input, output, cache_read, cache_write, cost)
+}
+
+
+fn zcode_title(text: str) -> str {
+    for line in text_lines(text.clone()) {
+        if line.trim().len() > 0 { return first_chars(line.trim(), 160) }
+    }
+    ""
+}
+
+pub fn scan_zcode(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    match zcode_root() {
+        .Some(root) => {
+            if is_dir(root.clone()) {
+                let skip: Vec<str> = [".checkpoints.jsonl", ".prompts.jsonl", ".meta.json"]
+                for path in collect_jsonl_excluding(root, skip, mut errors) {
+                    if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+                    match parse_zcode_file(pricing, path.clone()) {
+                        .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match zcode_legacy_root() {
+        .Some(root) => {
+            if is_dir(root.clone()) {
+                let files: Vec<str> = collect_json_files(root)
+                for path in files {
+                    if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+                    match parse_zcode_legacy_file(pricing, path.clone()) {
+                        .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        .None => {}
+    }
+    match zcode_db_path() {
+        .Some(path) => {
+            let (found, slot) = cached_db_sessions(cache.zcode.clone(), path, 4u8, pricing)
+            cache.zcode = slot
+            for item in move found { sessions.push(item) }
+        }
+        .None => {}
+    }
+}
+
+fn collect_json_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    if !is_dir(root.clone()) { return files }
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        for entry in list_entries(dir) {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                stack.push(path)
+            } else {
+                let name = basename_simple(path.clone())
+                if name.ends_with(".json") && !name.ends_with(".deleted.json") { files.push(path) }
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+fn parse_zcode_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path.clone())
+    if text.len() == 0 { return .None }
+    let id: str = file_stem(path.clone())
+    let project: str = decode_project_slug(basename_simple(parent_dir(path.clone())))
+    let title: str = ""
+    let model: str = ""
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let stored_cost: f64 = 0.0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let role = jstr(value, "role") ?? ""
+        if role != "user" && role != "assistant" { continue }
+        match jstr(value, "sessionId") {
+            .Some(found) => id = found.clone()
+            .None => match jstr(value, "session_id") {
+                .Some(found) => id = found.clone()
+                .None => {}
+            }
+        }
+        match jstr(value, "cwd") { .Some(cwd) => project = cwd.clone(), .None => {} }
+        let ts_v = match jget(value, "timestamp") {
+            .Some(v) => v
+            .None => match jget(value, "time") {
+                .Some(v) => v
+                .None => match jget(value, "createdAt") { .Some(v) =>v, .None => std.json.Value.Null }
+            }
+        }
+        let ts = timestamp_millis_value(ts_v)
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        messages += 1
+        let content = match jget(value, "content") { .Some(c) =>jtext_any(c), .None => "" }
+        if role == "user" && title.len() == 0 && content.trim().len() > 0 { title = zcode_title(content).clone() }
+        let model_v = match jget(value, "model") {
+            .Some(v) => v
+            .None => match jget(value, "modelId") {
+                .Some(v) => v
+                .None => match jget(value, "modelID") { .Some(v) =>v, .None => std.json.Value.Null }
+            }
+        }
+        let found_model = model_from_value(model_v)
+        if found_model.len() > 0 { model = found_model.clone() }
+        if role == "assistant" {
+            match jget(value, "usage") {
+                .Some(usage) => {
+                    let (ti, to, tr, tw, tc) = usage_tokens(usage)
+                    input += ti
+                    output += to
+                    cache_read += tr
+                    cache_write += tw
+                    stored_cost += tc
+                }
+                .None => {}
+            }
+        }
+    }
+    if messages == 0 { return .None }
+    let provider = provider_for_model(model.clone())
+    let cost = if stored_cost > 0.0 { stored_cost } else { estimate(pricing, provider, model, input, output, cache_read, cache_write) }
+    if title.len() == 0 { title = id.clone() }
+    .Some(Session {
+        key: "zcode:$id"
+        tool: "ZCode"
+        project: project.clone()
+        title: title.clone()
+        model: model.clone()
+        messages
+        input
+        output
+        cache_read
+        cache_write
+        cost
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+fn parse_zcode_legacy_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path.clone())
+    if text.len() == 0 { return .None }
+    let value = match parse_json_text(text) { .Some(v) =>v, .None => return .None }
+    let meta = jget(value, "meta") ?? std.json.Value.Null
+    let id: str = match jstr(meta, "acpSessionId") {
+        .Some(s) => s
+        .None => match jstr(meta, "taskId") {
+            .Some(s) => s
+            .None => file_stem(path.clone())
+        }
+    }
+    let project: str = jstr_or(meta, "workspacePath", "")
+    let title: str = jstr_or(meta, "title", "")
+    let messages: u64 = 0
+    let input: u64 = 0
+    let output: u64 = 0
+    let cache_read: u64 = 0
+    let cache_write: u64 = 0
+    let stored_cost: f64 = 0.0
+    let model: str = ""
+    let first_ts: i64 = timestamp_millis_value(jget(meta, "createdAt") ?? std.json.Value.Null)
+    let last_ts: i64 = timestamp_millis_value(jget(meta, "updatedAt") ?? std.json.Value.Null)
+    let items = jarr(value, "messages")
+    for item in items {
+        let role = jstr(item, "role") ?? ""
+        if role != "user" && role != "assistant" { continue }
+        messages += 1
+        let tsv = match jget(item, "timestamp") {
+            .Some(v) => v
+            .None => match jget(item, "createdAt") { .Some(v) =>v, .None => jget(item, "time") ?? std.json.Value.Null }
+        }
+        let ts = timestamp_millis_value(tsv)
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        let content = match jget(item, "content") { .Some(c) =>jtext_any(c), .None => "" }
+        if role == "user" && title.len() == 0 && content.trim().len() > 0 { title = zcode_title(content).clone() }
+        let model_v = match jget(item, "model") {
+            .Some(v) => v
+            .None => match jget(item, "modelId") { .Some(v) =>v, .None => jget(item, "modelID") ?? std.json.Value.Null }
+        }
+        let found_model = model_from_value(model_v)
+        if found_model.len() > 0 { model = found_model.clone() }
+        if role == "assistant" {
+            match jget(item, "usage") {
+                .Some(usage) => {
+                    let (ti, to, tr, tw, tc) = usage_tokens(usage)
+                    input += ti
+                    output += to
+                    cache_read += tr
+                    cache_write += tw
+                    stored_cost += tc
+                }
+                .None => {}
+            }
+        }
+    }
+    if messages == 0 { return .None }
+    let provider = provider_for_model(model.clone())
+    let cost = if stored_cost > 0.0 { stored_cost } else { estimate(pricing, provider, model, input, output, cache_read, cache_write) }
+    let final_title = if title.len() == 0 { id.clone() } else { title.clone() }
+    .Some(Session {
+        key: "zcode:$id"
+        tool: "ZCode"
+        project: project.clone()
+        title: final_title
+        model
+        messages
+        input
+        output
+        cache_read
+        cache_write
+        cost
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity
+
+pub fn scan_antigravity(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let roots: Vec<str> = Vec.new()
+    match env_path("SESSIONTREE_ANTIGRAVITY_ROOT") {
+        .Some(root) => roots.push(root)
+        .None => match home_dir() {
+            .Some(home) => {
+                let gemini = "$home/.gemini"
+                for entry in list_entries(gemini.clone()) {
+                    let path = std.path.join(gemini.clone(), entry.name)
+                    if entry.kind is std.sys.FileKind.Dir && entry.name.starts_with("antigravity") { roots.push(path) }
+                }
+            }
+            .None => {}
+        }
+    }
+    roots.sort()
+    for root in roots {
+        let brain = std.path.join(root.clone(), "brain")
+        for entry in list_entries(brain.clone()) {
+            if entry.kind is std.sys.FileKind.Dir {
+                let child = std.path.join(brain.clone(), entry.name)
+                let transcript = std.path.join(child.clone(), ".system_generated/logs/transcript.jsonl")
+                if exists(transcript.clone()) {
+                    let project = antigravity_project(root.clone(), basename_simple(child))
+                    if cached_file(cache, transcript.clone()) is .Some(hit) { sessions.push(hit); continue }
+                    match parse_antigravity_file(pricing, transcript.clone(), basename_simple(child), project) {
+                        .Some(session) => { store_file(mut cache, transcript.clone(), session.clone()); sessions.push(session) }
+                        .None => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn antigravity_project(root: str, id: str) -> str needs { std.sys.Fs } {
+    let metadata = std.path.join(root.clone(), "cache/conversation_metadata.json")
+    let text = read_text_opt(metadata)
+    if text.len() > 0 {
+        match parse_json_text(text) {
+            .Some(value) => {
+                let conversations = jget(value, "conversations") ?? std.json.Value.Null
+                for i in 0..conversations.len() {
+                    match conversations.at_view(i) {
+                        .Some(item) => {
+                            let uri = match jpath3(item.to_owned(), "summary", "WorkspaceURIs", "0") { .Some(v) =>v, .None => std.json.Value.Null }
+                            match uri.as_str() {
+                                .Some(s) => return antigravity_uri_path(s.clone())
+                                .None => {}
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    ""
+}
+
+fn antigravity_uri_path(uri: str) -> str {
+    let path = (uri.strip_prefix("file://") ?? uri).clone()
+    path.replace("%20", " ")
+}
+
+fn clean_tagged(text: str, tag: str) -> str {
+    let open = "<$tag>"
+    let close = "</$tag>"
+    let out: str = ""
+    let rest = text.clone()
+    let guard: u64 = 0
+    while guard < 64 {
+        guard += 1
+        let start = rest.find(open) ?? rest.len()
+        if start >= rest.len() {
+            out.push(rest.clone())
+            break
+        }
+        out.push(rest[0..start].clone())
+        let after = rest[start + open.len()..rest.len()].clone()
+        let end = after.find(close) ?? after.len()
+        if end >= after.len() {
+            break
+        }
+        rest = after[end + close.len()..after.len()].clone()
+    }
+    out
+}
+
+fn antigravity_text(text: str) -> str {
+    let a = clean_tagged(text.clone(), "ADDITIONAL_METADATA")
+    let b = clean_tagged(a, "USER_SETTINGS_CHANGE")
+    let c = b.replace("<USER_REQUEST>", "\n").replace("</USER_REQUEST>", "\n")
+    c.trim().clone()
+}
+
+fn parse_antigravity_file(pricing: Pricing, path: str, id: str, project: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path.clone())
+    if text.len() == 0 { return .None }
+    let title: str = ""
+    let messages: u64 = 0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let source = jstr(value, "source") ?? ""
+        let kind = jstr(value, "type") ?? ""
+        let role = if source == "USER_EXPLICIT" { "user" }
+            else if source == "MODEL" && (kind.len() == 0 || kind == "PLANNER_RESPONSE") { "assistant" }
+            else { continue }
+        let raw = jstr(value, "content") ?? ""
+        let text2 = if role == "user" { antigravity_text(raw) } else { raw.trim().clone() }
+        if text2.len() == 0 { continue }
+        messages += 1
+        let ts = rfc3339_millis(jstr(value, "created_at") ?? "")
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        if role == "user" && title.len() == 0 { title = zcode_title(text2).clone() }
+    }
+    if messages == 0 { return .None }
+    let final_title = if title.len() == 0 { id.clone() } else { title.clone() }
+    .Some(Session {
+        key: "antigravity:$id"
+        tool: "Antigravity"
+        project: project.clone()
+        title: final_title
+        model: "antigravity"
+        messages
+        input: 0
+        output: 0
+        cache_read: 0
+        cache_write: 0
+        cost: 0.0
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Kiro
+
+fn kiro_root() -> Option<str> needs { std.sys.Env } {
+    match env_path("SESSIONTREE_KIRO_ROOT") {
+        .Some(p) => .Some(p)
+        .None => match home_dir() { .Some(home) => .Some("$home/.kiro/sessions"), .None => .None }
+    }
+}
+
+pub fn scan_kiro(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let root = match kiro_root() { .Some(r) =>r, .None => return }
+    let cli_root = std.path.join(root.clone(), "cli")
+    if is_dir(cli_root.clone()) {
+        for path in collect_files(cli_root, ".jsonl", mut errors) {
+            if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+            match parse_kiro_cli_file(pricing, path.clone()) {
+                .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+                .None => {}
+            }
+        }
+    }
+    // IDE messages.jsonl under sess_* directories
+    if is_dir(root.clone()) {
+        let files: Vec<str> = collect_kiro_ide_files(root)
+        for path in files {
+            if cached_file(cache, path.clone()) is .Some(hit) { sessions.push(hit); continue }
+            match parse_kiro_ide_file(pricing, path.clone()) {
+                .Some(session) => { store_file(mut cache, path.clone(), session.clone()); sessions.push(session) }
+                .None => {}
+            }
+        }
+    }
+}
+
+fn collect_kiro_ide_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let files: Vec<str> = Vec.new()
+    let stack: Vec<str> = [root.clone()]
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? ""
+        for entry in list_entries(dir) {
+            let path = std.path.join(dir, entry.name)
+            if entry.kind is std.sys.FileKind.Dir {
+                stack.push(path)
+            } else if entry.name == "messages.jsonl" {
+                let parent = basename_simple(parent_dir(path.clone()))
+                if parent.starts_with("sess_") { files.push(path) }
+            }
+        }
+    }
+    files.sort()
+    files
+}
+
+fn kiro_text(content: std.json.Value) -> str {
+    match content.as_str() {
+        .Some(s) => s.trim().clone()
+        .None => {
+            let out: str = ""
+            for i in 0..content.len() {
+                match content.at_view(i) {
+                    .Some(part) => {
+                        let kind = jstr(part.to_owned(), "kind") ?? "text"
+                        if kind == "text" {
+                            match jstr(part.to_owned(), "data") {
+                                .Some(d) => {
+                                    if out.len() > 0 { out.push("\n") }
+                                    out.push(d.trim().clone())
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            out
+        }
+    }
+}
+
+fn parse_kiro_cli_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path.clone())
+    if text.len() == 0 { return .None }
+    let id: str = file_stem(path.clone())
+    let project: str = ""
+    let model: str = ""
+    // replace extension: file_stem + .json
+    let header = std.path.join(parent_dir(path.clone()), "${file_stem(path.clone())}.json")
+    let header_text = read_text_opt(header)
+    if header_text.len() > 0 {
+        match parse_json_text(header_text) {
+            .Some(value) => {
+                match jstr(value, "session_id") { .Some(found) => id = found.clone(), .None => {} }
+                match jstr(value, "cwd") { .Some(cwd) => project = cwd.clone(), .None => {} }
+                let mv = match jget(value, "model") { .Some(v) =>v, .None => jget(value, "modelId") ?? std.json.Value.Null }
+                let found_model = model_from_value(mv)
+                if found_model.len() > 0 { model = found_model.clone() }
+            }
+            .None => {}
+        }
+    }
+    let title: str = ""
+    let messages: u64 = 0
+    let first_ts: i64 = 0
+    let last_ts: i64 = 0
+    let last_assistant: str = ""
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let kind = jstr(value, "kind") ?? ""
+        let data = match jget(value, "data") { .Some(d) =>d, .None => continue }
+        let content = jget(data, "content") ?? std.json.Value.Null
+        let text2 = kiro_text(content)
+        if text2.trim().len() == 0 { continue }
+        let ts = timestamp_millis_value(jpath2(data, "meta", "timestamp") ?? std.json.Value.Null)
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        if kind == "Prompt" {
+            messages += 1
+            last_assistant = ""
+            if title.len() == 0 { title = zcode_title(text2).clone() }
+        } else if kind == "AssistantMessage" {
+            let message_id = jstr(data, "message_id") ?? ""
+            if message_id.len() > 0 && message_id == last_assistant { continue }
+            last_assistant = message_id
+            messages += 1
+        }
+    }
+    if messages == 0 { return .None }
+    let final_title = if title.len() == 0 { id.clone() } else { title.clone() }
+    .Some(Session {
+        key: "kiro:$id"
+        tool: "Kiro"
+        project: project.clone()
+        title: final_title
+        model
+        messages
+        input: 0
+        output: 0
+        cache_read: 0
+        cache_write: 0
+        cost: 0.0
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+fn kiro_ide_role_text(value: std.json.Value) -> (str, str) {
+    let payload = jget(value, "payload") ?? value.clone()
+    let operation = jstr(payload, "operationType") ?? ""
+    if operation == "Reasoning" { return ("", "") }
+    let kind = jstr(payload, "type") ?? jstr(payload, "role") ?? ""
+    let text2 = kiro_text(jget(payload, "content") ?? std.json.Value.Null)
+    let role = if kind == "user" || kind == "human" || kind == "prompt" { "user" }
+        else if kind == "assistant" || kind == "bot" || kind == "response" { "assistant" }
+        else { "" }
+    (role, text2)
+}
+
+fn parse_kiro_ide_file(pricing: Pricing, path: str) -> Option<Session> needs { std.sys.Fs } {
+    let text = read_text_opt(path.clone())
+    if text.len() == 0 { return .None }
+    let directory = parent_dir(path.clone())
+    let id: str = basename_simple(directory.clone())
+    let project: str = ""
+    let model: str = ""
+    let first_ts: i64 = 0
+    let session_text = read_text_opt(std.path.join(directory.clone(), "session.json"))
+    if session_text.len() > 0 {
+        match parse_json_text(session_text) {
+            .Some(value) => {
+                match jstr(value, "id") { .Some(found) => id = found.clone(), .None => {} }
+                let paths = jarr(value, "workspacePaths")
+                if paths.len() > 0 {
+                    match paths[0].as_str() { .Some(s) => project = s.clone(), .None => {} }
+                }
+                let mv = match jget(value, "model") { .Some(v) =>v, .None => jget(value, "modelId") ?? std.json.Value.Null }
+                let found_model = model_from_value(mv)
+                if found_model.len() > 0 { model = found_model.clone() }
+                first_ts = timestamp_millis_value(jget(value, "createdAt") ?? std.json.Value.Null)
+            }
+            .None => {}
+        }
+    }
+    let title: str = ""
+    let messages: u64 = 0
+    let last_ts = first_ts
+    for line in text_lines(text) {
+        let value = match parse_json_line(line.clone()) { .Some(v) => v, .None => continue }
+        let (role, text2) = kiro_ide_role_text(value.clone())
+        if role.len() == 0 || text2.trim().len() == 0 { continue }
+        messages += 1
+        let ts = rfc3339_millis(jstr(value, "timestamp") ?? "")
+        if ts > 0 {
+            first_ts = earlier_ts(first_ts, ts)
+            last_ts = std.num.max<i64>(last_ts, ts)
+        }
+        if role == "user" && title.len() == 0 { title = zcode_title(text2).clone() }
+    }
+    if messages == 0 { return .None }
+    let final_title = if title.len() == 0 { id.clone() } else { title.clone() }
+    .Some(Session {
+        key: "kiro:$id"
+        tool: "Kiro"
+        project: project.clone()
+        title: final_title
+        model
+        messages
+        input: 0
+        output: 0
+        cache_read: 0
+        cache_write: 0
+        cost: 0.0
+        first_ts
+        last_ts
+        file: path.clone()
+        signals: .None
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SQLite sources
+
+fn jval_text(value: bsqlite.OwnedVal) -> str {
+    match value {
+        .Null => ""
+        .Int(n) => "${n}"
+        .Real(f) => "${f}"
+        .Text(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+        .Blob(bytes) => std.text.from_utf8_lossy(bytes.view_of())
+    }
+}
+
+fn jval_num(value: bsqlite.OwnedVal) -> f64 {
+    match value {
+        .Null => 0.0
+        .Int(n) => n.to_f64()
+        .Real(f) => f
+        .Text(bytes) => {
+            let s = std.text.from_utf8_lossy(bytes.view_of())
+            std.num.parse_f64(s) ?? 0.0
+        }
+        .Blob(bytes) => 0.0
+    }
+}
+
+fn sql_query(mut db: bsqlite.Database, sql: str) -> Option<bsqlite.RowSet> needs { std.sys.Fs } {
+    try { .Some(db.query(sql)?) } catch { _ => .None }
+}
+
+fn sql_cell_text(rs: bsqlite.RowSet, row: u64, col: u64) -> str {
+    match rs.cell(row, col) {
+        .Some(v) => jval_text(v.to_owned())
+        .None => ""
+    }
+}
+
+fn sql_cell_num(rs: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    match rs.cell(row, col) {
+        .Some(v) => jval_num(v.to_owned())
+        .None => 0.0
+    }
+}
+
+fn sql_table_exists(mut db: bsqlite.Database, name: str) -> bool needs { std.sys.Fs } {
+    match sql_query(mut db, "SELECT name FROM sqlite_master WHERE type='table'") {
+        .Some(rs) => {
+            for i in 0..rs.rows.len() {
+                if sql_cell_text(rs, i, 0) == name { return true }
+            }
+            false
+        }
+        .None => false
+    }
+}
+
+fn sql_table_names(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    match sql_query(mut db, "SELECT name FROM sqlite_master WHERE type='table'") {
+        .Some(rs) => {
+            for i in 0..rs.rows.len() { out.push(sql_cell_text(rs, i, 0)) }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn has_str(items: Vec<str>, key: str) -> bool {
+    for item in items { if item == key { return true } }
+    false
+}
+
+fn sql_columns(mut db: bsqlite.Database, table: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    match sql_query(mut db, "SELECT * FROM $table LIMIT 0") {
+        .Some(rs) => {
+            for col in rs.columns { out.push(col.name.clone()) }
+        }
+        .None => {}
+    }
+    out
+}
+
+fn sql_has_col(cols: Vec<str>, name: str) -> bool {
+    for c in cols { if c == name { return true } }
+    false
+}
+
+fn sql_pick(cols: Vec<str>, name: str, fallback: str) -> str {
+    if sql_has_col(cols, name.clone()) { name.clone() } else { fallback.clone() }
+}
+
+fn find_str(vec: Vec<str>, key: str) -> u64 {
+    for i in 0..vec.len() { if vec[i] == key { return i } }
+    0xffffffffffffffffu64
+}
+
+pub fn scan_sqlite_sources(pricing: Pricing, mut cache: ScanCache, mut sessions: Vec<Session>, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    match opencode_db() {
+        .Some(path) => {
+            let (found, slot) = cached_db_sessions(cache.opencode.clone(), path, 0u8, pricing)
+            cache.opencode = slot
+            for item in move found { sessions.push(item) }
+        }
+        .None => {}
+    }
+    match mimocode_db() {
+        .Some(path) => {
+            let (found, slot) = cached_db_sessions(cache.mimo.clone(), path, 1u8, pricing)
+            cache.mimo = slot
+            for item in move found { sessions.push(item) }
+        }
+        .None => {}
+    }
+    match cursor_db() {
+        .Some(path) => {
+            let (found, slot) = cached_db_sessions(cache.cursor.clone(), path, 2u8, pricing)
+            cache.cursor = slot
+            for item in move found { sessions.push(item) }
+        }
+        .None => {}
+    }
+    match copilot_db() {
+        .Some(path) => {
+            let (found, slot) = cached_db_sessions(cache.copilot.clone(), path, 3u8, pricing)
+            cache.copilot = slot
+            for item in move found { sessions.push(item) }
+        }
+        .None => {}
+    }
+}
+
+fn cached_db_sessions(
+    slot: Option<DbCacheEntry>,
+    path: str,
+    kind: u8,
+    pricing: Pricing,
+) -> (Vec<Session>, Option<DbCacheEntry>) needs { std.sys.Fs } {
+    let meta = match file_meta(path.clone()) { .Some(m) => m, .None => return (Vec.new(), slot.clone()) }
+    match slot.clone() {
+        .Some(hit) => {
+            if hit.mtime == meta.0 && hit.size == meta.1 {
+                let out: Vec<Session> = Vec.new()
+                for ws in hit.sessions { out.push(ws.to_session()) }
+                return (out, slot.clone())
+            }
+        }
+        .None => {}
+    }
+    let found: Vec<Session> = if kind == 0u8 {
+        parse_opencode_tool(pricing, path.clone(), "OpenCode", "opencode")
+    } else if kind == 1u8 {
+        parse_opencode_tool(pricing, path.clone(), "MiMo", "mimo")
+    } else if kind == 4u8 {
+        parse_opencode_tool(pricing, path.clone(), "ZCode", "zcode")
+    } else if kind == 2u8 {
+        parse_cursor(pricing, path.clone())
+    } else {
+        parse_copilot(pricing, path.clone())
+    }
+    let wires: Vec<WireSession> = Vec.new()
+    for session in found.clone() { wires.push(WireSession.from_session(session)) }
+    let entry = DbCacheEntry { mtime: meta.0, size: meta.1, sessions: wires }
+    (found, .Some(entry))
+}
+
+fn opencode_db() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match env_path("SESSIONTREE_OPENCODE_DB") {
+        .Some(path) => if exists(path.clone()) { .Some(path) } else { .None }
+        .None => {
+            let candidates: Vec<str> = Vec.new()
+            match env_path("XDG_DATA_HOME") { .Some(d) => candidates.push("$d/opencode/opencode.db"), .None => {} }
+            match env_path("LOCALAPPDATA") { .Some(d) => candidates.push("$d/opencode/opencode.db"), .None => {} }
+            match env_path("APPDATA") { .Some(d) => candidates.push("$d/opencode/opencode.db"), .None => {} }
+            match home_dir() { .Some(h) => candidates.push("$h/.local/share/opencode/opencode.db"), .None => {} }
+            for path in candidates { if exists(path.clone()) { return .Some(path.clone()) } }
+            .None
+        }
+    }
+}
+
+fn mimocode_db() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match env_path("SESSIONTREE_MIMO_DB") {
+        .Some(path) => if exists(path.clone()) { .Some(path) } else { .None }
+        .None => {
+            let candidates: Vec<str> = Vec.new()
+            match env_path("MIMOCODE_HOME") { .Some(d) => candidates.push("$d/mimocode.db"), .None => {} }
+            match env_path("XDG_DATA_HOME") { .Some(d) => candidates.push("$d/mimocode/mimocode.db"), .None => {} }
+            match env_path("LOCALAPPDATA") { .Some(d) => candidates.push("$d/mimocode/mimocode.db"), .None => {} }
+            match env_path("APPDATA") { .Some(d) => candidates.push("$d/mimocode/mimocode.db"), .None => {} }
+            match home_dir() {
+                .Some(h) => {
+                    candidates.push("$h/.local/share/mimocode/mimocode.db")
+                    candidates.push("$h/Library/Application Support/mimocode/mimocode.db")
+                }
+                .None => {}
+            }
+            for path in candidates { if exists(path.clone()) { return .Some(path.clone()) } }
+            .None
+        }
+    }
+}
+
+fn opencode_model(raw: str) -> (str, str) {
+    if raw.len() == 0 { return ("", "opencode") }
+    match parse_json_text(raw.clone()) {
+        .Some(value) => {
+            let id = jstr_or(value, "id", "")
+            let provider = jstr_or(value, "providerID", "opencode")
+            (id, provider)
+        }
+        .None => (raw.clone(), "opencode".clone())
+    }
+}
+
+fn parse_opencode_tool(
+    pricing: Pricing,
+    path: str,
+    tool: str,
+    prefix: str,
+) -> Vec<Session> needs { std.sys.Fs } {
+    let sessions: Vec<Session> = Vec.new()
+    let db = try { bsqlite.Database.open(path.clone())? } catch { _ => return sessions }
+    defer bsqlite.Database.close(move db)
+    let tables = sql_table_names(mut db)
+    let has_sm = has_str(tables.clone(), "session_message")
+    let session_table = if has_sm && has_str(tables.clone(), "session_v2") { "session_v2" }
+        else if has_str(tables.clone(), "session") { "session" }
+        else if has_str(tables.clone(), "session_v2") { "session_v2" }
+        else { return sessions }
+    let cols = sql_columns(mut db, session_table)
+    let c_id = sql_pick(cols.clone(), "id", "''")
+    let c_title = sql_pick(cols.clone(), "title", "''")
+    let c_dir = sql_pick(cols.clone(), "directory", "''")
+    let c_created = sql_pick(cols.clone(), "time_created", "0")
+    let c_updated = sql_pick(cols.clone(), "time_updated", "0")
+    let c_cost = sql_pick(cols.clone(), "cost", "0")
+    let c_in = sql_pick(cols.clone(), "tokens_input", "0")
+    let c_out = sql_pick(cols.clone(), "tokens_output", "0")
+    let c_reason = sql_pick(cols.clone(), "tokens_reasoning", "0")
+    let c_cr = sql_pick(cols.clone(), "tokens_cache_read", "0")
+    let c_cw = sql_pick(cols.clone(), "tokens_cache_write", "0")
+    let c_model = sql_pick(cols.clone(), "model", "NULL")
+    let sql = "SELECT $c_id, $c_title, $c_dir, $c_created, $c_updated, $c_cost, $c_in, $c_out, $c_reason, $c_cr, $c_cw, $c_model FROM $session_table"
+
+    let counts: Vec<(str, u64)> = Vec.new()
+    let turns: Vec<(str, u64, u64, u64, u64, u64, u64, f64)> = Vec.new()
+    let models: Map<str, (str, str)> = Map.new()
+    let has_message = has_str(tables.clone(), "message")
+    let tokens_cols = sql_has_col(cols.clone(), "tokens_input") && sql_has_col(cols.clone(), "cost")
+    if has_sm {
+        match sql_query(mut db, "SELECT session_id, COUNT(*) FROM session_message WHERE type IN ('user','assistant') GROUP BY session_id") {
+            .Some(rs) => {
+                for i in 0..rs.rows.len() {
+                    counts.push((sql_cell_text(rs, i, 0), num_u64(sql_cell_num(rs, i, 1))))
+                }
+            }
+            .None => {}
+        }
+    } else if has_message {
+        match sql_query(mut db, "SELECT session_id, COUNT(*) FROM message GROUP BY session_id") {
+            .Some(rs) => {
+                for i in 0..rs.rows.len() {
+                    counts.push((sql_cell_text(rs, i, 0), num_u64(sql_cell_num(rs, i, 1))))
+                }
+            }
+            .None => {}
+        }
+    }
+    if !tokens_cols {
+        if has_sm {
+            let q = "SELECT session_id, COUNT(*), SUM(COALESCE(json_extract(data,'$.tokens.input'),0)), SUM(COALESCE(json_extract(data,'$.tokens.output'),0)), SUM(COALESCE(json_extract(data,'$.tokens.reasoning'),0)), SUM(COALESCE(json_extract(data,'$.tokens.cache.read'),0)), SUM(COALESCE(json_extract(data,'$.tokens.cache.write'),0)), SUM(COALESCE(json_extract(data,'$.cost'),0)) FROM session_message WHERE type IN ('user','assistant') GROUP BY session_id"
+            match sql_query(mut db, q) {
+                .Some(rs) => {
+                    for i in 0..rs.rows.len() {
+                        turns.push((
+                            sql_cell_text(rs, i, 0),
+                            num_u64(sql_cell_num(rs, i, 1)),
+                            num_u64(sql_cell_num(rs, i, 2)),
+                            num_u64(sql_cell_num(rs, i, 3)),
+                            num_u64(sql_cell_num(rs, i, 4)),
+                            num_u64(sql_cell_num(rs, i, 5)),
+                            num_u64(sql_cell_num(rs, i, 6)),
+                            sql_cell_num(rs, i, 7),
+                        ))
+                    }
+                }
+                .None => {}
+            }
+        } else if has_message {
+            let q = "SELECT session_id, COUNT(*), SUM(COALESCE(json_extract(data,'$.tokens.input'),0)), SUM(COALESCE(json_extract(data,'$.tokens.output'),0)), SUM(COALESCE(json_extract(data,'$.tokens.reasoning'),0)), SUM(COALESCE(json_extract(data,'$.tokens.cache.read'),0)), SUM(COALESCE(json_extract(data,'$.tokens.cache.write'),0)), SUM(COALESCE(json_extract(data,'$.cost'),0)) FROM message WHERE json_extract(data,'$.role') IN ('user','assistant') GROUP BY session_id"
+            match sql_query(mut db, q) {
+                .Some(rs) => {
+                    for i in 0..rs.rows.len() {
+                        turns.push((
+                            sql_cell_text(rs, i, 0),
+                            num_u64(sql_cell_num(rs, i, 1)),
+                            num_u64(sql_cell_num(rs, i, 2)),
+                            num_u64(sql_cell_num(rs, i, 3)),
+                            num_u64(sql_cell_num(rs, i, 4)),
+                            num_u64(sql_cell_num(rs, i, 5)),
+                            num_u64(sql_cell_num(rs, i, 6)),
+                            sql_cell_num(rs, i, 7),
+                        ))
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    if !sql_has_col(cols.clone(), "model") {
+        let mq = if has_sm {
+            "SELECT session_id, COALESCE(json_extract(data,'$.modelID'), json_extract(data,'$.model.id'), json_extract(data,'$.model.modelID')), COALESCE(json_extract(data,'$.providerID'), json_extract(data,'$.model.providerID'), json_extract(data,'$.provider')) FROM session_message WHERE type='assistant' ORDER BY time_created"
+        } else {
+            "SELECT session_id, COALESCE(json_extract(data,'$.modelID'), json_extract(data,'$.model.id'), json_extract(data,'$.model.modelID')), COALESCE(json_extract(data,'$.providerID'), json_extract(data,'$.model.providerID'), json_extract(data,'$.provider')) FROM message WHERE json_extract(data,'$.role')='assistant' ORDER BY time_created"
+        }
+        match sql_query(mut db, mq) {
+            .Some(rs) => {
+                for i in 0..rs.rows.len() {
+                    let sid = sql_cell_text(rs, i, 0)
+                    let model = sql_cell_text(rs, i, 1)
+                    let provider = sql_cell_text(rs, i, 2)
+                    if model.len() > 0 { models.insert(sid, (model, provider)) }
+                }
+            }
+            .None => {}
+        }
+    }
+    let _ = has_message
+    match sql_query(mut db, sql) {
+        .Some(rs) => {
+            for i in 0..rs.rows.len() {
+                let id = sql_cell_text(rs, i, 0)
+                let title = sql_cell_text(rs, i, 1)
+                let directory = sql_cell_text(rs, i, 2)
+                let created = sql_cell_num(rs, i, 3).to_i64()
+                let updated = sql_cell_num(rs, i, 4).to_i64()
+                let stored_cost = sql_cell_num(rs, i, 5)
+                let input = num_u64(sql_cell_num(rs, i, 6))
+                let output = num_u64(sql_cell_num(rs, i, 7))
+                let reasoning = num_u64(sql_cell_num(rs, i, 8))
+                let cache_read = num_u64(sql_cell_num(rs, i, 9))
+                let cache_write = num_u64(sql_cell_num(rs, i, 10))
+                let stored_model = sql_cell_text(rs, i, 11)
+                let ti = find_str_lookup_turn(turns, id.clone())
+                let turn_messages: u64 = 0
+                let turn_cost: f64 = 0.0
+                if ti < turns.len() {
+                    turn_messages = turns[ti].1
+                    if input + output + reasoning + cache_read + cache_write == 0 {
+                        input = turns[ti].2
+                        output = turns[ti].3
+                        reasoning = turns[ti].4
+                        cache_read = turns[ti].5
+                        cache_write = turns[ti].6
+                    }
+                    turn_cost = turns[ti].7
+                }
+                let messages = if turn_messages > 0 { turn_messages } else { 0 }
+                if messages == 0 {
+                    let ci = find_str_u64(counts, id.clone())
+                    if ci < counts.len() { messages = counts[ci].1 }
+                }
+                let model_raw = stored_model.clone()
+                let provider_raw = "opencode"
+                if model_raw.len() == 0 {
+                    match models.get_cloned(id.clone()) {
+                        .Some(found) => {
+                            model_raw = found.0.clone()
+                            if found.1.len() > 0 { provider_raw = found.1.clone() }
+                        }
+                        .None => {}
+                    }
+                }
+                let (model_id, provider) = if model_raw.len() > 0 && model_raw.starts_with("{") {
+                    opencode_model(model_raw)
+                } else if model_raw.len() > 0 {
+                    (model_raw, if provider_raw.len() > 0 { provider_raw } else { "opencode".clone() })
+                } else {
+                    ("", "opencode")
+                }
+                let cost = if stored_cost > 0.0 { stored_cost } else { 0.0 }
+                if cost == 0.0 && turn_cost > 0.0 { cost = turn_cost }
+                if cost == 0.0 {
+                    cost = estimate(pricing, provider, model_id, input, output + reasoning, cache_read, cache_write)
+                }
+                let title2 = if title.trim().len() == 0 { "(untitled session)".clone() } else { title.trim().clone() }
+                sessions.push(Session {
+                    key: "$prefix:$id"
+                    tool: tool.clone()
+                    project: directory
+                    title: title2
+                    model: model_id
+                    messages
+                    input
+                    output: output + reasoning
+                    cache_read
+                    cache_write
+                    cost
+                    first_ts: created
+                    last_ts: std.num.max<i64>(updated, created)
+                    file: path.clone()
+                    signals: .None
+                })
+            }
+        }
+        .None => {}
+    }
+    sessions
+}
+
+fn add_opencode_message(
+    mut counts: Vec<(str, u64)>,
+    mut turns: Vec<(str, u64, u64, u64, u64, u64, u64, f64)>,
+    mut models: Map<str, (str, str)>,
+    sid: str,
+    kind: str,
+    data_text: str,
+) {
+    let value = match parse_json_text(data_text) { .Some(v) => v, .None => return }
+    let ci = find_str_u64(counts, sid.clone())
+    if ci < counts.len() {
+        counts[ci] = (sid.clone(), counts[ci].1 + 1)
+    } else {
+        counts.push((sid.clone(), 1))
+    }
+    add_opencode_parsed_message(mut counts, mut turns, mut models, sid, kind.clone(), value)
+}
+
+fn add_opencode_parsed_message(
+    mut counts: Vec<(str, u64)>,
+    mut turns: Vec<(str, u64, u64, u64, u64, u64, u64, f64)>,
+    mut models: Map<str, (str, str)>,
+    sid: str,
+    role: str,
+    value: std.json.Value,
+) {
+    let tokens = jget(value.clone(), "tokens") ?? std.json.Value.Null
+    let usage = jget(value.clone(), "usage") ?? std.json.Value.Null
+    let cache = jget(tokens.clone(), "cache") ?? std.json.Value.Null
+    let input = pos_num(jget(tokens.clone(), "input") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "inputTokens") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "input_tokens") ?? std.json.Value.Null)
+    let output = pos_num(jget(tokens.clone(), "output") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "outputTokens") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "output_tokens") ?? std.json.Value.Null)
+    let reasoning = pos_num(jget(tokens.clone(), "reasoning") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "reasoningTokens") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "reasoning_tokens") ?? std.json.Value.Null)
+    let cache_read = pos_num(jget(cache.clone(), "read") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "cachedInputTokens") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "cache_read_input_tokens") ?? std.json.Value.Null)
+    let cache_write = pos_num(jget(cache, "write") ?? std.json.Value.Null)
+        + pos_num(jget(usage.clone(), "cacheWriteTokens") ?? std.json.Value.Null)
+        + pos_num(jget(usage, "cache_creation_input_tokens") ?? std.json.Value.Null)
+    let cost = jf64_or(value.clone(), "cost", 0.0)
+    let ti = find_str_lookup_turn(turns, sid.clone())
+    if ti < turns.len() {
+        let old = turns[ti].clone()
+        turns[ti] = (
+            sid.clone(),
+            old.1 + 1,
+            old.2 + input,
+            old.3 + output,
+            old.4 + reasoning,
+            old.5 + cache_read,
+            old.6 + cache_write,
+            old.7 + cost,
+        )
+    } else {
+        turns.push((sid.clone(), 1, input, output, reasoning, cache_read, cache_write, cost))
+    }
+    if role == "assistant" {
+        let model = match jget(value.clone(), "modelID") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match jget(value.clone(), "model") {
+                .Some(v) => match v.as_str() {
+                    .Some(s) => s
+                    .None => jstr(v, "modelID") ?? jstr(v, "id") ?? ""
+                }
+                .None => ""
+            }
+        }
+        let provider = match jget(value.clone(), "providerID") {
+            .Some(v) => v.as_str() ?? ""
+            .None => match jget(value, "provider") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+        }
+        if model.len() > 0 {
+            models.insert(sid.clone(), (model, provider))
+        }
+    }
+}
+
+fn pos_num(value: std.json.Value) -> u64 {
+    match jnum_i64(value) {
+        .Some(n) => if n > 0 { n.to_u64() } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+fn find_str_lookup_turn(items: Vec<(str, u64, u64, u64, u64, u64, u64, f64)>, key: str) -> u64 {
+    for i in 0..items.len() { if items[i].0 == key { return i } }
+    0xffffffffffffffffu64
+}
+
+fn num_u64(f: f64) -> u64 {
+    if f > 0.0 { f.to_u64() } else { 0u64 }
+}
+
+fn find_str_u64(items: Vec<(str, u64)>, key: str) -> u64 {
+    for i in 0..items.len() { if items[i].0 == key { return i } }
+    0xffffffffffffffffu64
+}
+
+
+fn find_str_model(items: Vec<(str, str, str)>, key: str) -> u64 {
+    for i in 0..items.len() { if items[i].0 == key { return i } }
+    0xffffffffffffffffu64
+}
+
+// Cursor
+fn cursor_db() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match env_path("SESSIONTREE_CURSOR_DB") {
+        .Some(path) => if exists(path.clone()) { .Some(path) } else { .None }
+        .None => {
+            let candidates: Vec<str> = Vec.new()
+            match home_dir() {
+                .Some(home) => {
+                    candidates.push("$home/Library/Application Support/Cursor/User/globalStorage/state.vscdb")
+                    candidates.push("$home/.config/Cursor/User/globalStorage/state.vscdb")
+                }
+                .None => {}
+            }
+            match env_path("APPDATA") { .Some(d) => candidates.push("$d/Cursor/User/globalStorage/state.vscdb"), .None => {} }
+            for path in candidates { if exists(path.clone()) { return .Some(path.clone()) } }
+            .None
+        }
+    }
+}
+
+fn cursor_value(mut db: bsqlite.Database, key: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Text(std.bytes.of_str(key))]
+    let rs = try { db.query_params("SELECT value FROM cursorDiskKV WHERE key = ?1", params.view_of())? } catch { _ => return .None }
+    if rs.rows.len() == 0 { return .None }
+    let text = sql_cell_text(rs, 0, 0)
+    if text.len() == 0 { return .None }
+    parse_json_text(text)
+}
+
+fn cursor_merge(base: std.json.Value, extra: std.json.Value) -> std.json.Value {
+    match (base, extra) {
+        (.Object { keys, values }, .Object { keys: ek, values: ev }) => {
+            let builder = std.json.object()
+            for i in 0..keys.len() {
+                builder.push(keys[i].clone(), values[i].clone())
+            }
+            for i in 0..ek.len() {
+                let key = ek[i].clone()
+                let val = ev[i].clone()
+                let exists: bool = false
+                for j in 0..keys.len() {
+                    if keys[j] == key {
+                        exists = true
+                        if values[j].is_null() && !val.is_null() {
+                            // skip replace in builder; append override would duplicate; acceptable
+                        }
+                    }
+                }
+                if !exists && !val.is_null() {
+                    builder.push(key, val)
+                }
+            }
+            builder.finish()
+        }
+        _ => base
+    }
+}
+
+fn cursor_bubbles(mut db: bsqlite.Database, composer_id: str) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let bubbles: Vec<std.json.Value> = Vec.new()
+    let composer = match cursor_value(mut db, "composerData:$composer_id") { .Some(v) =>v, .None => return bubbles }
+    let conversation = jarr(composer.clone(), "conversation")
+    if conversation.len() > 0 {
+        for item in conversation {
+            let id = jstr(item.clone(), "bubbleId") ?? ""
+            if id.len() > 0 {
+                match cursor_value(mut db, "bubbleId:$composer_id:$id") {
+                    .Some(extra) => bubbles.push(cursor_merge(item.clone(), extra))
+                    .None => bubbles.push(item.clone())
+                }
+            } else {
+                bubbles.push(item.clone())
+            }
+        }
+        return bubbles
+    }
+    let headers = jarr(composer, "fullConversationHeadersOnly")
+    for header in headers {
+        let id = jstr(header, "bubbleId") ?? ""
+        if id.len() > 0 {
+            match cursor_value(mut db, "bubbleId:$composer_id:$id") {
+                .Some(v) => bubbles.push(v)
+                .None => {}
+            }
+        }
+    }
+    bubbles
+}
+
+fn cursor_bubble_model(value: std.json.Value) -> Option<str> {
+    match jpath2(value.clone(), "modelInfo", "modelName") {
+        .Some(m) => match m.as_str() { .Some(s) => if s != "default" { .Some(s) } else { .None }, .None => .None }
+        .None => match jstr(value, "modelName") {
+            .Some(s) => if s != "default" { .Some(s) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+fn cursor_project(header: std.json.Value) -> str {
+    match jpath3(header.clone(), "workspaceIdentifier", "uri", "fsPath") {
+        .Some(v) => match v.as_str() { .Some(s) => return s, .None => {} }
+        .None => {}
+    }
+    match jpath3(header.clone(), "draftTarget", "environment", "uri") {
+        .Some(env) => match jpath2(env, "uri", "fsPath") {
+            .Some(v) => match v.as_str() { .Some(s) => return s, .None => {} }
+            .None => {}
+        }
+        .None => {}
+    }
+    let repos = jarr(header, "trackedGitRepos")
+    if repos.len() > 0 {
+        match jstr(repos[0].clone(), "repoPath") { .Some(s) => return s, .None => {} }
+    }
+    ""
+}
+
+fn cursor_title(header: std.json.Value, bubbles: Vec<std.json.Value>) -> str {
+    match jstr(header.clone(), "name") {
+        .Some(t) => if t.len() > 0 { return first_chars(t.clone(), 160) }
+        .None => {}
+    }
+    match jstr(header, "subtitle") {
+        .Some(t) => if t.len() > 0 { return first_chars(t, 160) }
+        .None => {}
+    }
+    for bubble in bubbles {
+        if (jnum_i64(jget(bubble.clone(), "type") ?? std.json.Value.Null) ?? 0) == 1 {
+            match jstr(bubble, "text") {
+                .Some(t) => if t.len() > 0 { return first_chars(t, 160) }
+                .None => {}
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_cursor(pricing: Pricing, path: str) -> Vec<Session> needs { std.sys.Fs } {
+    let sessions: Vec<Session> = Vec.new()
+    let db = try { bsqlite.Database.open(path.clone())? } catch { _ => return sessions }
+    defer bsqlite.Database.close(move db)
+    let rs = match sql_query(mut db, "SELECT composerId, createdAt, lastUpdatedAt, value FROM composerHeaders ORDER BY createdAt ASC") {
+        .Some(r) => r
+        .None => return sessions
+    }
+    for i in 0..rs.rows.len() {
+        let id = sql_cell_text(rs, i, 0)
+        let created = sql_cell_num(rs, i, 1).to_i64()
+        let updated = sql_cell_num(rs, i, 2).to_i64()
+        let header_text = sql_cell_text(rs, i, 3)
+        let header = match parse_json_text(header_text) { .Some(v) =>v, .None => std.json.Value.Null }
+        let bubbles = cursor_bubbles(mut db, id.clone())
+        let messages: u64 = 0
+        let input: u64 = 0
+        let output: u64 = 0
+        let model: str = ""
+        for bubble in bubbles.clone() {
+            let kind = jnum_i64(jget(bubble.clone(), "type") ?? std.json.Value.Null) ?? 0
+            if kind != 1 && kind != 2 { continue }
+            messages += 1
+            if kind == 2 {
+                match cursor_bubble_model(bubble.clone()) {
+                    .Some(found) => model = found.clone()
+                    .None => {}
+                }
+                match jget(bubble, "tokenCount") {
+                    .Some(tokens) => {
+                        let ti = ji64(tokens.clone(), "inputTokens") ?? 0
+                        let to = ji64(tokens, "outputTokens") ?? 0
+                        if ti > 0 { input += ti.to_u64() }
+                        if to > 0 { output += to.to_u64() }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let project = cursor_project(header.clone())
+        let title = cursor_title(header, bubbles)
+        sessions.push(Session {
+            key: "cursor:$id"
+            tool: "Cursor"
+            project
+            title: if title.len() == 0 { "(untitled session)".clone() } else { title.clone() }
+            model: if model.len() == 0 { "cursor".clone() } else { model }
+            messages
+            input
+            output
+            cache_read: 0
+            cache_write: 0
+            cost: 0.0
+            first_ts: created
+            last_ts: std.num.max<i64>(updated, created)
+            file: path.clone()
+            signals: .None
+        })
+    }
+    sessions
+}
+
+// Copilot
+fn copilot_db() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match env_path("SESSIONTREE_COPILOT_DB") {
+        .Some(path) => if exists(path.clone()) { .Some(path) } else { .None }
+        .None => {
+            let candidates: Vec<str> = Vec.new()
+            match home_dir() {
+                .Some(home) => {
+                    for edition in ["Code", "Code - Insiders"] {
+                        candidates.push("$home/Library/Application Support/$edition/User/globalStorage/github.copilot-chat/session-store.db")
+                        candidates.push("$home/.config/$edition/User/globalStorage/github.copilot-chat/session-store.db")
+                    }
+                }
+                .None => {}
+            }
+            match env_path("APPDATA") {
+                .Some(data) => {
+                    for edition in ["Code", "Code - Insiders"] {
+                        candidates.push("$data/$edition/User/globalStorage/github.copilot-chat/session-store.db")
+                    }
+                }
+                .None => {}
+            }
+            for path in candidates { if exists(path.clone()) { return .Some(path.clone()) } }
+            .None
+        }
+    }
+}
+
+pub fn parse_copilot(pricing: Pricing, path: str) -> Vec<Session> needs { std.sys.Fs } {
+    let sessions: Vec<Session> = Vec.new()
+    let db = try { bsqlite.Database.open(path.clone())? } catch { _ => return sessions }
+    defer bsqlite.Database.close(move db)
+    let rs = match sql_query(mut db, "SELECT id, COALESCE(cwd, ''), COALESCE(repository, ''), COALESCE(summary, ''), COALESCE(agent_name, ''), COALESCE(created_at, ''), COALESCE(updated_at, '') FROM sessions ORDER BY created_at ASC") {
+        .Some(r) => r
+        .None => return sessions
+    }
+    for i in 0..rs.rows.len() {
+        let id = sql_cell_text(rs, i, 0)
+        let cwd = sql_cell_text(rs, i, 1)
+        let repository = sql_cell_text(rs, i, 2)
+        let summary = sql_cell_text(rs, i, 3)
+        let agent = sql_cell_text(rs, i, 4)
+        let created_text = sql_cell_text(rs, i, 5)
+        let updated_text = sql_cell_text(rs, i, 6)
+        let created = rfc3339_millis(created_text)
+        let updated = rfc3339_millis(updated_text)
+        let turn_count: u64 = 0
+        let first_user: str = ""
+        // Query turns for this session id (safe: ids are usually UUIDs; use escaped single quotes)
+        let safe_id = id.replace("'", "''")
+        let turn_sql = "SELECT COALESCE(user_message, '') FROM turns WHERE session_id = '$safe_id' ORDER BY turn_index ASC"
+        match sql_query(mut db, turn_sql) {
+            .Some(turns) => {
+                turn_count = turns.rows.len()
+                for j in 0..turns.rows.len() {
+                    let u = sql_cell_text(turns, j, 0)
+                    if first_user.len() == 0 && u.trim().len() > 0 { first_user = u.trim().clone() }
+                }
+            }
+            .None => {}
+        }
+        let title = ""
+        if summary.trim().len() > 0 { title = first_chars(summary.trim(), 160) }
+        else if first_user.len() > 0 { title = first_chars(first_user, 160) }
+        else if agent.len() > 0 { title = agent.clone() }
+        if title.len() == 0 { title = "(untitled session)".clone() }
+        let project = if cwd.len() == 0 { repository } else { cwd }
+        sessions.push(Session {
+            key: "copilot:$id"
+            tool: "Copilot"
+            project
+            title
+            model: "copilot"
+            messages: turn_count
+            input: 0
+            output: 0
+            cache_read: 0
+            cache_write: 0
+            cost: 0.0
+            first_ts: created
+            last_ts: std.num.max<i64>(updated, created)
+            file: path.clone()
+            signals: .None
+        })
+    }
+    sessions
+}
+
+pub fn dedupe_sessions(sessions: Vec<Session>) -> Vec<Session> {
+    let out: Vec<Session> = Vec.new()
+    for session in sessions {
+        let dot = session.key.rfind(":") ?? session.key.len()
+        let id = if dot < session.key.len() { session.key[dot + 1..session.key.len()].clone() } else { session.key.clone() }
+        let id_ok = id.len() >= 8
+        let merged: bool = false
+        for i in 0..out.len() {
+            if out[i].tool != session.tool { continue }
+            if out[i].project != session.project { continue }
+            if out[i].key == session.key {
+                let score_new = session.input + session.output + session.messages
+                let score_old = out[i].input + out[i].output + out[i].messages
+                if is_subagent_path(session.file) || is_subagent_path(out[i].file) {
+                    merge_session(mut out[i], session.clone())
+                } else if score_new > score_old || (score_new == score_old && session.cost > out[i].cost) {
+                    out[i] = session.clone()
+                }
+                merged = true
+            } else if id_ok && out[i].key.contains(":") {
+                let odot = out[i].key.rfind(":") ?? out[i].key.len()
+                let oid = if odot < out[i].key.len() { out[i].key[odot + 1..out[i].key.len()].clone() } else { "" }
+                if oid == id && (is_subagent_path(session.file) || is_subagent_path(out[i].file)) {
+                    merge_session(mut out[i], session.clone())
+                    merged = true
+                }
+            }
+        }
+        if !merged { out.push(session.clone()) }
+    }
+    out
+}
+
+fn is_subagent_path(file: str) -> bool {
+    let normalized = file.replace("\\", "/")
+    normalized.contains("/subagents/")
+}
+
+fn merge_session(mut existing: Session, incoming: Session) {
+    let input = existing.input + incoming.input
+    let output = existing.output + incoming.output
+    let cache_read = existing.cache_read + incoming.cache_read
+    let cache_write = existing.cache_write + incoming.cache_write
+    let cost = existing.cost + incoming.cost
+    let messages = existing.messages + incoming.messages
+    let first_ts = earlier_ts(existing.first_ts, incoming.first_ts)
+    let last_ts = std.num.max<i64>(existing.last_ts, incoming.last_ts)
+    let signals = merge_options(existing.signals.clone(), incoming.signals.clone())
+    let merged = if is_subagent_path(existing.file) && !is_subagent_path(incoming.file) {
+        incoming
+    } else {
+        existing.clone()
+    }
+    existing.input = input
+    existing.output = output
+    existing.cache_read = cache_read
+    existing.cache_write = cache_write
+    existing.cost = cost
+    existing.messages = messages
+    existing.first_ts = first_ts
+    existing.last_ts = last_ts
+    existing.signals = signals
+    existing.project = merged.project
+    existing.title = merged.title
+    existing.model = merged.model
+    existing.file = merged.file
+}

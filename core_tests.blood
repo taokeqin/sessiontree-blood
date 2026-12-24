@@ -1,0 +1,172 @@
+namespace sessiontree
+
+fn test_session(key: str, tool: str, project: str, title: str, input: u64, output: u64, last_ts: i64) -> Session {
+    Session {
+        key: key.clone()
+        tool: tool.clone()
+        project: project.clone()
+        title: title.clone()
+        model: "claude-sonnet"
+        messages: 2
+        input: input
+        output: output
+        cost: 0.1
+        first_ts: last_ts - 1000
+        last_ts
+        file: "/tmp/${key}.jsonl"
+    }
+}
+
+test "tree groups agent project session and totals" {
+    let sessions: Vec<Session> = [
+        test_session("claude:a", "Claude Code", "/tmp/a", "first", 10, 5, 1000),
+        test_session("codex:b", "Codex", "/tmp/a", "second", 30, 7, 2000),
+    ]
+    let snap = build_tree(sessions, Vec.new(), 5u64)
+    assert snap.root.sessions == 2
+    assert snap.root.children.len() == 2
+    assert snap.root.tokens() == 52
+    match find(snap.root.clone(), "agent:Codex") {
+        .Some(agent) => assert agent.tokens() == 37
+        .None => assert false
+    }
+}
+
+test "mosaic preserves area and follows metric" {
+    let a = Node { path: "a", name: "a", kind: "session", input: 9, output: 0 }
+    let b = Node { path: "b", name: "b", kind: "session", input: 1, output: 0 }
+    let nodes: Vec<Node> = [a, b]
+    let tiles = mosaic(nodes, 100.0, 80.0, .Tokens, 1u8)
+    assert tiles.len() == 2
+    assert tiles[0].node.name == "a"
+    let area: f32 = tiles[0].width * tiles[0].height + tiles[1].width * tiles[1].height
+    assert (area - 8000.0).abs() < 0.5
+}
+
+test "bounded children caps without losing parent weight" {
+    let parent = Node { path: "p", name: "p", kind: "project", input: 100 }
+    for i in 0..260u64 {
+        parent.children.push(Node { path: "s$i", name: "s$i", kind: "session", tool: "Claude Code", input: i + 1, last_ts: i.to_i64() })
+    }
+    let bounded = bounded_children(parent, .Tokens)
+    assert bounded.len() == 240
+}
+
+test "formatting helpers" {
+    assert count(1234567) == "1,234,567"
+    assert compact(1500) == "1.5K"
+    assert compact(1000000) == "1.0M"
+    assert money(0.0) == "$0.00"
+    assert money(1.5) == "$1.50"
+    let cursor = Node { tool: "Cursor" }
+    assert cost_text(cursor) == "—"
+}
+
+test "pricing picks providers and fallback" {
+    let pricing = parse_pricing(PRICING_JSON) ?? Pricing {}
+    match pricing.price_for("anthropic", "claude-sonnet-4-5") {
+        .Some(p) => assert p.input == 3.0
+        .None => assert false
+    }
+    match pricing.price_for("qwen", "qwen3-coder") {
+        .Some(q) => assert q.input == 0.3
+        .None => assert false
+    }
+    let cost = estimate(pricing, "anthropic", "claude-sonnet-4-5", 1000000, 0, 0, 0)
+    assert (cost - 3.0).abs() < 0.001
+}
+
+test "cache wire round trip keeps signals" {
+    let session = Session {
+        key: "claude:x"
+        tool: "Claude Code"
+        project: "/p"
+        title: "t"
+        model: "m"
+        messages: 3
+        input: 10
+        output: 20
+        cost: 0.5
+        first_ts: 100
+        last_ts: 200
+        file: "/f"
+        signals: .Some(SessionSignals { turns: 2, compactions: 1, auto_compactions: 1, error_kinds: [("rate_limit", 2)], error_samples: ["slow"] })
+    }
+    let wire = WireSession.from_session(session)
+    let text = std.json.encode(wire)
+    let back = try { std.json.decode<WireSession>(text)? } catch { std.json.Bad { .. } => WireSession {} }
+    let got = back.to_session()
+    assert got.key == "claude:x"
+    assert got.cache_read == 0
+    assert got.signals is .Some(_)
+    match got.signals {
+        .Some(sig) => {
+            assert sig.turns == 2
+            assert sig.compactions == 1
+            assert sig.auto_compactions == 1
+            assert sig.error_kinds.len() == 1
+            assert sig.error_kinds[0].0 == "rate_limit"
+            assert sig.error_kinds[0].1 == 2u32
+        }
+        .None => assert false
+    }
+}
+
+test "review finds compaction restart cache and errors" {
+    let signals = SessionSignals {
+        turns: 3
+        compactions: 1
+        auto_compactions: 1
+        compact_pre_tokens_max: 200000
+        api_errors: 1
+        rate_limit_events: 1
+        error_kinds: [("rate_limit", 1)]
+    }
+    let s1 = Session {
+        key: "claude:x"
+        tool: "Claude Code"
+        project: "/p"
+        title: "session"
+        model: "claude-sonnet"
+        messages: 2
+        input: 60000
+        output: 100
+        cache_read: 0
+        first_ts: 0
+        last_ts: 10000
+        file: "/tmp/s1.jsonl"
+        signals: .Some(signals)
+    }
+    let s2 = Session {
+        key: "claude:y"
+        tool: "Claude Code"
+        project: "/p"
+        title: "session"
+        model: "claude-sonnet"
+        messages: 2
+        input: 100
+        output: 10
+        first_ts: 20000
+        last_ts: 30000
+        file: "/tmp/s2.jsonl"
+        signals: .Some(SessionSignals {})
+    }
+    let snap = build_tree([s1, s2], Vec.new(), 0u64)
+    let found = insights(snap)
+    let kinds: Vec<InsightKind> = []
+    for insight in found { kinds.push(insight.kind) }
+    assert kinds.len() >= 3
+}
+
+test "report markdown and csv mention scope" {
+    provide { std.sys.Clock.Live } {
+        let s = test_session("claude:a", "Claude Code", "/tmp/a", "first", 1000, 500, 1000)
+        let snap = build_tree([s], Vec.new(), 0u64)
+        let md = markdown(snap.root.clone(), "All time", .Tokens, "Tokens", "test")
+        assert md.contains("# SessionTree report")
+        assert md.contains("claude-sonnet")
+        let text = csv(snap.root)
+        assert text.starts_with("agent,project,session,model")
+        assert text.contains("Claude Code")
+    }
+}

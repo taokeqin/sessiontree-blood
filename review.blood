@@ -1,0 +1,294 @@
+/// Local, rule-based review of sessions: context pressure, likely restarts,
+/// cache misses and rate limits/errors.
+namespace sessiontree
+
+const RESTART_GAP_MS: i64 = 900000
+const HIGH_FIRST_INPUT: u64 = 50000
+const HIGH_UNCACHED_INPUT: u64 = 50000
+const LOW_CACHE_HIT: f64 = 0.20
+const CACHE_MIN_TURNS: u32 = 2
+
+@derive(Copy, Eq, Show)
+pub enum InsightKind { Compaction, Restart, CacheMiss, Errors }
+
+@derive(Copy, Eq, Ord, Show)
+pub enum Severity { Critical, Warning, Info }
+
+@derive(Copy, Eq, Show)
+pub enum Confidence { Confirmed, Likely, Possible }
+
+pub struct Insight {
+    pub kind: InsightKind = .Compaction
+    pub severity: Severity = .Info
+    pub confidence: Confidence = .Confirmed
+    pub tool: str = ""
+    pub project: str = ""
+    pub project_title: str = ""
+    pub project_path: str = ""
+    pub count: u64 = 0
+    pub session_paths: Vec<str> = []
+    pub models: Vec<str> = []
+    pub auto_compactions: u64 = 0
+    pub max_pre_tokens: u64 = 0
+    pub cache_hit_rate: Option<f64> = .None
+    pub rate_limit_events: u64 = 0
+    pub api_errors: u64 = 0
+    pub last_ts: i64 = 0
+}
+
+pub struct Focus {
+    pub kind: InsightKind = .Compaction
+    pub project: str = ""
+    pub paths: Vec<str> = []
+}
+
+pub fn Insight.key(v: Insight) -> str {
+    "${v.kind.key()}:${v.project_path}"
+}
+
+pub fn InsightKind.key(k: InsightKind) -> str {
+    match k {
+        .Compaction => "compaction"
+        .Restart => "restart"
+        .CacheMiss => "cache"
+        .Errors => "errors"
+    }
+}
+
+pub fn Insight.kind_key(v: Insight) -> str { v.kind.key() }
+
+pub fn Insight.focus(v: Insight) -> Focus {
+    Focus { kind: v.kind, project: v.project.clone(), paths: v.session_paths.clone() }
+}
+
+pub fn insight_matches(insight: Insight, key: str) -> bool { insight.key() == key }
+
+pub fn insights(snapshot: Snapshot) -> Vec<Insight> {
+    let out: Vec<Insight> = Vec.new()
+    for agent in snapshot.root.children {
+        for project in agent.children {
+            if project.kind != "project" { continue }
+            let leaves: Vec<Node> = Vec.new()
+            for session in project.children {
+                if session.kind == "session" && session.signals is .Some(_) {
+                    leaves.push(session.clone())
+                }
+            }
+            if leaves.len() == 0 { continue }
+            let project_name = if project.name.is_empty() { project.title.clone() } else { project.name.clone() }
+            let project_title = if project.title.is_empty() { project.name.clone() } else { project.title.clone() }
+            let base = Insight {
+                tool: project.tool.clone()
+                project: project_name
+                project_title
+                project_path: project.path.clone()
+                models: project_models(leaves)
+            }
+            match compaction_insight(leaves, base.clone()) {
+                .Some(v) => out.push(v)
+                .None => {}
+            }
+            match restart_insight(leaves, base.clone()) {
+                .Some(v) => out.push(v)
+                .None => {}
+            }
+            match cache_insight(leaves, base.clone()) {
+                .Some(v) => out.push(v)
+                .None => {}
+            }
+            match error_insight(leaves, base) {
+                .Some(v) => out.push(v)
+                .None => {}
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let sa = severity_rank(a.severity)
+        let sb = severity_rank(b.severity)
+        if sa != sb {
+            if sa < sb { .Less } else { .Greater }
+        } else if a.last_ts != b.last_ts {
+            if a.last_ts > b.last_ts { .Less } else { .Greater }
+        } else if a.count != b.count {
+            if a.count > b.count { .Less } else { .Greater }
+        } else { .Equal }
+    }
+    out
+}
+
+fn severity_rank(s: Severity) -> u8 {
+    match s { .Critical => 0, .Warning => 1, .Info => 2 }
+}
+
+fn project_models(leaves: Vec<Node>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for leaf in leaves {
+        let m = leaf.model.trim().clone()
+        if m.len() > 0 && !contains_str(out, m) { out.push(m) }
+    }
+    out.sort()
+    out
+}
+
+fn contains_str(items: Vec<str>, key: str) -> bool {
+    for item in items { if item == key { return true } }
+    false
+}
+
+fn compaction_insight(leaves: Vec<Node>, base: Insight) -> Option<Insight> {
+    let matching: Vec<Node> = Vec.new()
+    for leaf in leaves {
+        match leaf.signals {
+            .Some(sig) => if sig.compactions > 0 { matching.push(leaf.clone()) }
+            .None => {}
+        }
+    }
+    if matching.len() == 0 { return .None }
+    let auto: u64 = 0
+    let max_pre: u64 = 0
+    let last_ts: i64 = 0
+    let paths: Vec<str> = Vec.new()
+    for leaf in matching {
+        paths.push(leaf.path.clone())
+        last_ts = std.num.max<i64>(last_ts, leaf.last_ts)
+        match leaf.signals {
+            .Some(sig) => {
+                auto += sig.auto_compactions.to_u64()
+                max_pre = std.num.max<u64>(max_pre, sig.compact_pre_tokens_max)
+            }
+            .None => {}
+        }
+    }
+    let v = base.clone()
+    v.kind = .Compaction
+    v.severity = if auto > 0 || paths.len() >= 2 { .Warning } else { .Info }
+    v.confidence = .Confirmed
+    v.count = paths.len()
+    v.session_paths = paths
+    v.auto_compactions = auto
+    v.max_pre_tokens = max_pre
+    v.last_ts = last_ts
+    .Some(v)
+}
+
+fn restart_insight(leaves: Vec<Node>, base: Insight) -> Option<Insight> {
+    // Sort sessions by first activity.
+    let sorted = leaves.clone()
+    sorted.sort_by { a, b =>
+        if a.first_ts < b.first_ts { .Less } else if a.first_ts > b.first_ts { .Greater } else { .Equal }
+    }
+    let paths: Vec<str> = Vec.new()
+    let explicit: bool = false
+    let last_ts: i64 = 0
+    for i in 1..sorted.len() {
+        let previous = sorted[i - 1]
+        let next = sorted[i]
+        let gap = next.first_ts - previous.last_ts
+        if gap < 0 || gap > RESTART_GAP_MS { continue }
+        if previous.model.len() > 0 && next.model.len() > 0 && previous.model != next.model { continue }
+        let pressure_prev = match previous.signals {
+            .Some(sig) => pressure(sig)
+            .None => false
+        }
+        let high_input = match next.signals {
+            .Some(sig) => sig.first_turn_input >= HIGH_FIRST_INPUT
+            .None => false
+        }
+        if pressure_prev || high_input {
+            explicit = explicit || pressure_prev
+            paths.push(next.path.clone())
+            last_ts = std.num.max<i64>(last_ts, next.last_ts)
+        }
+    }
+    if paths.len() == 0 { return .None }
+    let v = base.clone()
+    v.kind = .Restart
+    v.severity = .Warning
+    v.confidence = if explicit { .Likely } else { .Possible }
+    v.count = paths.len()
+    v.session_paths = paths
+    v.last_ts = last_ts
+    .Some(v)
+}
+
+fn cache_insight(leaves: Vec<Node>, base: Insight) -> Option<Insight> {
+    let matching: Vec<Node> = Vec.new()
+    let rates: f64 = 0.0
+    let likely: bool = false
+    let last_ts: i64 = 0
+    for leaf in leaves {
+        let sig = match leaf.signals { .Some(s) => s, .None => continue }
+        if sig.turns < CACHE_MIN_TURNS { continue }
+        if leaf.uncached_input() < HIGH_UNCACHED_INPUT { continue }
+        let rate = match leaf.cache_hit_rate() { .Some(r) => r, .None => continue }
+        if rate < LOW_CACHE_HIT {
+            rates += rate
+            if sig.cache_miss_turns > 0 { likely = true }
+            matching.push(leaf.clone())
+            last_ts = std.num.max<i64>(last_ts, leaf.last_ts)
+        }
+    }
+    if matching.len() == 0 { return .None }
+    let paths: Vec<str> = Vec.new()
+    for leaf in matching.clone() { paths.push(leaf.path.clone()) }
+    let v = base.clone()
+    v.kind = .CacheMiss
+    v.severity = .Warning
+    v.confidence = if likely { .Likely } else { .Possible }
+    v.count = matching.len()
+    v.session_paths = paths
+    v.cache_hit_rate = .Some(rates / matching.len().to_f64())
+    v.last_ts = last_ts
+    .Some(v)
+}
+
+fn error_insight(leaves: Vec<Node>, base: Insight) -> Option<Insight> {
+    let matching: Vec<Node> = Vec.new()
+    let rate_limits: u64 = 0
+    let auth: u64 = 0
+    let last_ts: i64 = 0
+    for leaf in leaves {
+        let sig = match leaf.signals { .Some(s) => s, .None => continue }
+        if actionable_errors(sig.clone()) > 0 {
+            rate_limits += sig.rate_limit_events.to_u64()
+            auth += auth_errors(sig)
+            matching.push(leaf.clone())
+            last_ts = std.num.max<i64>(last_ts, leaf.last_ts)
+        }
+    }
+    if matching.len() == 0 { return .None }
+    let paths: Vec<str> = Vec.new()
+    for leaf in matching { paths.push(leaf.path.clone()) }
+    let v = base.clone()
+    v.kind = .Errors
+    v.severity = if rate_limits >= 2 || auth >= 2 { .Critical } else { .Warning }
+    v.confidence = .Confirmed
+    v.count = paths.len()
+    v.session_paths = paths
+    v.rate_limit_events = rate_limits
+    v.api_errors = auth
+    v.last_ts = last_ts
+    .Some(v)
+}
+
+fn actionable_errors(sig: SessionSignals) -> u64 {
+    sig.rate_limit_events.to_u64() + auth_errors(sig)
+}
+
+pub fn auth_errors(sig: SessionSignals) -> u64 {
+    let total: u64 = 0
+    for pair in sig.error_kinds {
+        let kind = pair.0
+        if kind == "forbidden" || kind == "unauthorized" || kind == "http_401" || kind == "http_403" {
+            total += pair.1.to_u64()
+        }
+    }
+    total
+}
+
+fn pressure(sig: SessionSignals) -> bool {
+    sig.compactions > 0 || sig.api_errors > 0 || sig.rate_limit_events > 0
+        || sig.connection_errors > 0 || sig.interrupted
+}
+
+pub fn session_filter_paths(focus: Focus) -> Vec<str> { focus.paths.clone() }

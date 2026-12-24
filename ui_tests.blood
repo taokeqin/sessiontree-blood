@@ -1,0 +1,149 @@
+namespace sessiontree
+
+fn ui_test_state() -> UiState {
+    let a = Session {
+        key: "claude:one"
+        tool: "Claude Code"
+        project: "/work/app"
+        title: "First long session title"
+        model: "claude-sonnet"
+        messages: 4
+        input: 1000
+        output: 500
+        cost: 0.25
+        first_ts: 1000
+        last_ts: 2000
+        file: "/tmp/one.jsonl"
+        signals: .Some(SessionSignals { turns: 2, compactions: 1 })
+    }
+    let b = Session {
+        key: "codex:two"
+        tool: "Codex"
+        project: "/work/other"
+        title: "Second session"
+        model: "gpt-5"
+        messages: 2
+        input: 300
+        output: 100
+        cost: 0.1
+        first_ts: 500
+        last_ts: 1500
+        file: "/tmp/two.jsonl"
+    }
+    let snap = build_tree([a, b], Vec.new(), 0u64)
+    UiState { raw: snap.clone(), snapshot: snap, selection: "root".clone(), scope: "root".clone() }
+}
+
+test "ui choosing a tile selects then enters a group" {
+    let s = ui_test_state()
+    update(mut s, .Select("agent:Claude Code".clone()))
+    assert s.selection == "agent:Claude Code"
+    assert s.scope == "root"
+    update(mut s, .Select("agent:Claude Code".clone()))
+    assert s.scope == "agent:Claude Code"
+    update(mut s, .Up)
+    assert s.scope == "root"
+    update(mut s, .Enter("agent:Codex|project:/work/other".clone()))
+    assert s.scope == "agent:Codex|project:/work/other"
+    update(mut s, .Back)
+    assert s.scope == "agent:Codex"
+    update(mut s, .Up)
+    assert s.scope == "root"
+}
+
+test "ui selecting a session sets details selection" {
+    let s = ui_test_state()
+    update(mut s, .Enter("agent:Claude Code|project:/work/app".clone()))
+    let path = match find(s.snapshot.root.clone(), s.scope.clone()) {
+        .Some(p) => match p.children[0].clone() { c => c.path.clone() }
+        .None => "".clone()
+    }
+    update(mut s, .Select(path.clone()))
+    assert s.selection == path
+    update(mut s, .Back)
+    assert s.selection == s.scope
+}
+
+test "ui range and focus actions queue refilter" {
+    let s = ui_test_state()
+    update(mut s, .Range(.Last7))
+    assert s.actions.len() == 1
+    assert s.range is .Last7
+    update(mut s, .ClearFocus)
+    assert s.actions.len() == 2
+}
+
+test "share summary masks names and numbers" {
+    let s = ui_test_state()
+    let text = share_summary(s)
+    assert text.contains("Project 1")
+    assert text.contains("Agent 1")
+    let masked = UiState { raw: s.raw.clone(), snapshot: s.snapshot.clone(), share_numbers: true }
+    let text2 = share_summary(masked)
+    assert text2.contains("•••")
+}
+
+test "search finds sessions by title and model" {
+    let s = ui_test_state()
+    let hits = search_hits(s.snapshot.root.clone(), "second".clone(), .Tokens)
+    assert hits.len() >= 1
+    let hits2 = search_hits(s.snapshot.root.clone(), "claude-sonnet".clone(), .Tokens)
+    assert hits2.len() >= 1
+}
+
+test "ui renders headlessly" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let s = ui_test_state()
+    let w = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w.step_with(s, mut sh, ui.OutlineText { advance: 8.0 }, draw)
+    assert w.rect_of(ui.key("win").child("root").child("toolbar")) is .Some(_)
+    assert w.rect_of(ui.key("win").child("root").child("body").child("maparea").child("treemap")) is .Some(_)
+}
+
+test "ui dialog states render headlessly" {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let text = ui.OutlineText { advance: 8.0 }
+    let base = ui_test_state()
+    // compare
+    let s1 = ui_test_state()
+    s1.compare_open = true
+    let w1 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w1.step_with(s1, mut sh, text, draw)
+    // share
+    let s2 = ui_test_state()
+    s2.share_open = true
+    let w2 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w2.step_with(s2, mut sh, text, draw)
+    // custom
+    let s3 = ui_test_state()
+    s3.custom_open = true
+    let w3 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w3.step_with(s3, mut sh, text, draw)
+    // review panel
+    let s4 = ui_test_state()
+    s4.panel = .Review
+    let w4 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w4.step_with(s4, mut sh, text, draw)
+    // details selection
+    let s5 = ui_test_state()
+    match find(s5.snapshot.root.clone(), "agent:Claude Code".clone()) {
+        .Some(agent) => match agent.children[0].clone() {
+            project => s5.selection = project.children[0].path.clone()
+        }
+        .None => {}
+    }
+    let w5 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w5.step_with(s5, mut sh, text, draw)
+    // live panel with one session
+    let s6 = ui_test_state()
+    s6.panel = .Live
+    s6.live = .Some(LiveReport { generated_ms: 1000, matched: [LiveSession {
+        pids: [123u32], agent: "Claude Code", status: "working", can_close: "no (busy)",
+        matched_by: "project", session_key: "claude:one", project: "/work/app",
+        title: "First long session title", last_message_ms: 900, idle_secs: 5,
+        cpu_percent: 3.0, location: "Terminal", started_secs_ago: 20
+    }], unmatched: [UnmatchedProcess { pid: 7u32, agent: "Pi", cpu_percent: 1.0, location: "launchd", command: "pi" }] })
+    let w6 = ui.Scene.open<Msg>(512u64, W, H)
+    let _ = w6.step_with(s6, mut sh, text, draw)
+    assert base.selection == "root"
+}

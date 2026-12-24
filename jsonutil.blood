@@ -1,0 +1,201 @@
+/// Small dynamic JSON helpers over `std.json.Value`.
+namespace sessiontree
+
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => .Some(x.to_owned())
+        .None => .None
+    }
+}
+
+pub fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_str() {
+            .Some(s) => .Some(s.clone())
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn jstr_or(v: std.json.Value, key: str, fallback: str) -> str {
+    match jstr(v, key) {
+        .Some(s) => s
+        .None => fallback.clone()
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> Option<bool> {
+    match v.get_view(key) {
+        .Some(x) => x.as_bool()
+        .None => .None
+    }
+}
+
+pub fn jbool_or(v: std.json.Value, key: str, fallback: bool) -> bool {
+    match jbool(v, key) {
+        .Some(b) => b
+        .None => fallback
+    }
+}
+
+pub fn jnum_i64(v: std.json.Value) -> Option<i64> {
+    match v.as_f64() {
+        .Some(f) => .Some(f.to_i64())
+        .None => match v.as_str() {
+            .Some(s) => .Some(s.parse_i64() ?? 0)
+            .None => .None
+        }
+    }
+}
+
+pub fn ji64(v: std.json.Value, key: str) -> Option<i64> {
+    match v.get_view(key) {
+        .Some(x) => jnum_i64(x)
+        .None => .None
+    }
+}
+
+pub fn ji64_or(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match ji64(v, key) {
+        .Some(n) => n
+        .None => fallback
+    }
+}
+
+pub fn jf64(v: std.json.Value, key: str) -> Option<f64> {
+    match v.get_view(key) {
+        .Some(x) => match x.as_f64() {
+            .Some(f) => .Some(f)
+            .None => match x.as_str() {
+                .Some(s) => .Some(std.num.parse_f64(s) ?? 0.0)
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn jf64_or(v: std.json.Value, key: str, fallback: f64) -> f64 {
+    match jf64(v, key) {
+        .Some(f) => f
+        .None => fallback
+    }
+}
+
+pub fn ju64(v: std.json.Value, key: str) -> u64 {
+    let n = ji64(v, key) ?? 0
+    if n > 0 { n.to_u64() } else { 0u64 }
+}
+
+pub fn jarr(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match v.get_view(key) {
+        .Some(x) => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for i in 0..x.len() {
+                match x.at_view(i) {
+                    .Some(item) => out.push(item.to_owned())
+                    .None => {}
+                }
+            }
+            out
+        }
+        .None => Vec.new()
+    }
+}
+
+pub fn jpath2(v: std.json.Value, a: str, b: str) -> Option<std.json.Value> {
+    match jget(v, a) {
+        .Some(inner) => jget(inner, b)
+        .None => .None
+    }
+}
+
+pub fn jpath3(v: std.json.Value, a: str, b: str, c: str) -> Option<std.json.Value> {
+    match jpath2(v, a, b) {
+        .Some(inner) => jget(inner, c)
+        .None => .None
+    }
+}
+
+pub fn jhas(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(_) => true
+        .None => false
+    }
+}
+
+pub fn jis_null(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => x.is_null()
+        .None => true
+    }
+}
+
+/// Text from a JSON value: a string, an array of `{text}` or strings joined by newlines.
+pub fn jtext_any(value: std.json.Value) -> str {
+    match value.as_str() {
+        .Some(s) => {
+            let out: str = ""
+            out.push(s.trim().clone())
+            out
+        }
+        .None => {
+            let out: str = ""
+            let items: Vec<std.json.Value> = Vec.new()
+            for i in 0..value.len() {
+                match value.at_view(i) {
+                    .Some(item) => items.push(item.to_owned())
+                    .None => {}
+                }
+            }
+            for item in items {
+                match item.as_str() {
+                    .Some(s) => {
+                        if out.len() > 0 { out.push("\n") }
+                        out.push(s.trim())
+                    }
+                    .None => match jstr(item, "text") {
+                        .Some(t) => {
+                            if out.len() > 0 { out.push("\n") }
+                            out.push(t.trim())
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Content parts used by Claude/Codex: strings, or `{type:"text", text}` objects.
+pub fn jtext_content(value: std.json.Value) -> str {
+    match value.as_str() {
+        .Some(s) => {
+            let out: str = ""
+            out.push(s.trim().clone())
+            out
+        }
+        .None => {
+            let out: str = ""
+            for i in 0..value.len() {
+                match value.at_view(i) {
+                    .Some(item) => {
+                        let is_text = jstr(item, "type") ?? "text"
+                        if is_text == "text" {
+                            let t = jstr(item, "text") ?? ""
+                            let t2 = t.trim()
+                            if t2.len() > 0 {
+                                if out.len() > 0 { out.push("\n") }
+                                out.push(t2)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            out
+        }
+    }
+}

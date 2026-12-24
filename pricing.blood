@@ -1,0 +1,245 @@
+/// Model prices: an embedded snapshot from community tables, with an
+/// optional user override in the app's data directory.
+namespace sessiontree
+
+@derive(Eq, Show)
+pub struct Price {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+}
+
+pub fn Price.cost(p: Price, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+    (input.to_f64() * p.input
+        + output.to_f64() * p.output
+        + cache_read.to_f64() * p.cache_read
+        + cache_write.to_f64() * p.cache_write) / 1000000.0
+}
+
+@derive(Eq, Show)
+pub struct PricingEntry {
+    pub prefixes: Vec<str> = []
+    pub price: Price = Price {}
+}
+
+@derive(Eq, Show)
+pub struct Provider {
+    pub aliases: Vec<str> = []
+    pub entries: Vec<PricingEntry> = []
+}
+
+@derive(Eq, Show)
+pub struct Pricing {
+    pub providers: Vec<Provider> = []
+    pub fallback: Vec<PricingEntry> = []
+    pub source: str = ""
+}
+
+pub fn PricingEntry.matches(e: PricingEntry, model: str) -> bool {
+    for prefix in e.prefixes {
+        if model.starts_with(prefix) { return true }
+    }
+    false
+}
+
+fn field_str(value: std.json.Value, key: str) -> str {
+    match value.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+fn field_f64(value: std.json.Value, key: str) -> f64 {
+    match value.get_view(key) {
+        .Some(v) => v.as_f64() ?? 0.0
+        .None => 0.0
+    }
+}
+
+fn field_array(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    match value.get_view(key) {
+        .Some(v) => {
+            let out: Vec<std.json.Value> = Vec.new()
+            for i in 0..v.len() {
+                match v.at_view(i) {
+                    .Some(item) => out.push(item.to_owned())
+                    .None => {}
+                }
+            }
+            out
+        }
+        .None => Vec.new()
+    }
+}
+
+pub fn parse_pricing(text: str) -> Option<Pricing> {
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    let pricing = Pricing { source: field_str(root, "source") }
+    for item in field_array(root, "providers") {
+        let provider = Provider {}
+        for alias in field_array(item, "aliases") {
+            let s = alias.as_str() ?? ""
+            if s.len() > 0 { provider.aliases.push(s) }
+        }
+        for entry_value in field_array(item, "entries") {
+            let entry = parse_entry(entry_value)
+            provider.entries.push(entry)
+        }
+        pricing.providers.push(provider)
+    }
+    for entry_value in field_array(root, "fallback") {
+        pricing.fallback.push(parse_entry(entry_value))
+    }
+    .Some(pricing)
+}
+
+fn parse_entry(value: std.json.Value) -> PricingEntry {
+    let entry = PricingEntry {
+        price: Price {
+            input: field_f64(value, "input")
+            output: field_f64(value, "output")
+            cache_read: field_f64(value, "cache_read")
+            cache_write: field_f64(value, "cache_write")
+        }
+    }
+    for m in field_array(value, "match") {
+        let s = m.as_str() ?? ""
+        if s.len() > 0 { entry.prefixes.push(s) }
+    }
+    entry
+}
+
+pub fn Pricing.merge(mut s: Pricing, user: Pricing) {
+    let providers = user.providers.clone()
+    for p in s.providers.clone() { providers.push(p.clone()) }
+    s.providers = providers
+    let fallback = user.fallback.clone()
+    for e in s.fallback.clone() { fallback.push(e.clone()) }
+    s.fallback = fallback
+    if user.source.len() > 0 { s.source = user.source.clone() }
+}
+
+pub fn app_dir() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len() == 0 { return .None }
+    if std.os.target() is .MacOs {
+        return .Some("$home/Library/Application Support/Sessiontree")
+    }
+    if std.os.target() is .Windows {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("APPDATA") ?? ""
+        if base.len() == 0 { return .None }
+        return .Some("$base/Sessiontree")
+    }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if xdg.len() > 0 { return .Some("$xdg/sessiontree") }
+    .Some("$home/.local/share/sessiontree")
+}
+
+pub fn home_dir() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? ""
+    if home.len() == 0 { .None } else { .Some(home) }
+}
+
+pub fn load_pricing() -> Pricing needs { std.sys.Fs, std.sys.Env } {
+    let pricing = parse_pricing(PRICING_JSON) ?? Pricing {}
+    let override_path: str = std.sys.Env.var("SESSIONTREE_PRICING") ?? {
+        match app_dir() {
+            .Some(dir) => "$dir/pricing.json"
+            .None => ""
+        }
+    }
+    if override_path.len() > 0 {
+        let text = read_text_opt(override_path)
+        if text.len() > 0 {
+            match parse_pricing(text) {
+                .Some(user) => pricing.merge(user)
+                .None => {}
+            }
+        }
+    }
+    pricing
+}
+
+pub fn lowercase(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+pub fn eq_ignore_ascii(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+pub fn Pricing.price_for(s: Pricing, provider: str, model: str) -> Option<Price> {
+    let prov = lowercase(provider)
+    let mdl = lowercase(model)
+    match s.provider_price(prov, mdl) {
+        .Some(price) => return .Some(price)
+        .None => {}
+    }
+    if mdl.contains("free") { return .None }
+    let bare = model_basename(mdl)
+    for entry in s.fallback {
+        if entry.matches(bare) { return .Some(entry.price) }
+    }
+    match infer_provider(bare) {
+        .Some(inferred) => s.provider_price(inferred, bare)
+        .None => .None
+    }
+}
+
+pub fn model_basename(model: str) -> str {
+    let pos = model.rfind("/") ?? model.len()
+    if pos < model.len() { return model[pos + 1..model.len()].clone() } else { return model.clone() }
+}
+
+pub fn infer_provider(model: str) -> Option<str> {
+    if model.starts_with("deepseek") { .Some("deepseek") }
+    else if model.starts_with("glm") { .Some("zai") }
+    else if model.starts_with("mimo") { .Some("xiaomi") }
+    else if model.starts_with("qwen") { .Some("qwen") }
+    else if model.starts_with("kimi") { .Some("moonshot") }
+    else { .None }
+}
+
+pub fn Pricing.provider_price(s: Pricing, provider: str, model: str) -> Option<Price> {
+    for group in s.providers {
+        let alias_ok: bool = false
+        for alias in group.aliases {
+            if eq_ignore_ascii(alias, provider) { alias_ok = true }
+        }
+        if alias_ok {
+            for entry in group.entries {
+                if entry.matches(model) { return .Some(entry.price) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Pricing.for_model(s: Pricing, provider: str, model: str) -> f64 {
+    match s.price_for(provider, model) {
+        .Some(p) => p.cost(0, 0, 0, 0)
+        .None => 0.0
+    }
+}
+
+pub fn provider_for_model(model: str) -> str {
+    let m = lowercase(model)
+    if m.starts_with("claude") { "anthropic" }
+    else if m.starts_with("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("codex") { "openai" }
+    else if m.starts_with("gemini") { "gemini" }
+    else if m.starts_with("deepseek") { "deepseek" }
+    else if m.starts_with("glm") { "zai" }
+    else if m.starts_with("mimo") { "xiaomi" }
+    else if m.starts_with("qwen") { "qwen" }
+    else if m.starts_with("kimi") { "moonshot" }
+    else { "" }
+}
+
+pub fn estimate(pricing: Pricing, provider: str, model: str, input: u64, output: u64, cache_read: u64, cache_write: u64) -> f64 {
+    let prov = if provider.len() > 0 { provider } else { provider_for_model(model) }
+    match pricing.price_for(prov, model) {
+        .Some(price) => price.cost(input, output, cache_read, cache_write)
+        .None => 0.0
+    }
+}
