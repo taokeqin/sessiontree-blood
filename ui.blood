@@ -120,7 +120,7 @@ pub fn run_ui() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Cl
     if !sh.is_open() { return 2u8 }
     defer sh.close()
     let state = new_state()
-    let scene = ui.Scene.open<Msg>(2048u64, W, H)
+    let scene = ui.Scene.open<Msg>(16384u64, W, H)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENT_CAP, NO_EVENT)
     let text = ui.OutlineText { advance: 8.0 }
     let open = true
